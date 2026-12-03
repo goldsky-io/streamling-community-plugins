@@ -18,6 +18,9 @@ pub struct SqsSinkConfig {
     pub region: Option<String>,
     pub endpoint_url: Option<String>,
     pub assume_role: Option<AssumeRoleConfig>,
+    /// Write `decimal_arb` values without fractional trailing zeros, as
+    /// Mirror's SQS sink does. Defaults to false.
+    pub compact_decimals: bool,
 }
 
 impl SqsSinkConfig {
@@ -67,6 +70,7 @@ impl SqsSinkConfig {
             region,
             endpoint_url: opts.lookup_non_empty("endpoint_url"),
             assume_role,
+            compact_decimals: opts.get_parsed_or("compact_decimals", false)?,
         })
     }
 }

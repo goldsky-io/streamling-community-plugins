@@ -15,7 +15,10 @@ use streamling_common::types::decimal_arb_legacy::upgrade_legacy_wide_int_batch;
 
 use crate::utils::decimal_arb::{decimal_arb_leaves_as_text, nests_decimal_arb};
 
-fn decimal_arb_columns_as_text(batch: &RecordBatch) -> Result<RecordBatch, ArrowError> {
+fn decimal_arb_columns_as_text(
+    batch: &RecordBatch,
+    compact: bool,
+) -> Result<RecordBatch, ArrowError> {
     // A plugin source may still emit the retired FixedSizeBinary(32) u256/i256 columns.
     let upgraded = upgrade_legacy_wide_int_batch(batch)
         .map_err(|e| ArrowError::InvalidArgumentError(e.to_string()))?;
@@ -33,7 +36,7 @@ fn decimal_arb_columns_as_text(batch: &RecordBatch) -> Result<RecordBatch, Arrow
         .fields()
         .iter()
         .zip(batch.columns())
-        .map(|(field, column)| decimal_arb_leaves_as_text(field, column))
+        .map(|(field, column)| decimal_arb_leaves_as_text(field, column, compact))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .unzip();
@@ -43,9 +46,14 @@ fn decimal_arb_columns_as_text(batch: &RecordBatch) -> Result<RecordBatch, Arrow
 /// Convert a RecordBatch to newline-delimited JSON, one JSON object per row.
 ///
 /// `decimal_arb` columns are serialized as decimal strings (e.g.
-/// `"12345678901234567890"`). Rows are zero-copy slices of one shared buffer.
-pub fn record_batch_to_line_delimited_json(batch: &RecordBatch) -> Result<Vec<Bytes>, ArrowError> {
-    let transformed = decimal_arb_columns_as_text(batch)?;
+/// `"12345678901234567890"`); `compact_decimals` drops their fractional
+/// trailing zeros (`"5.000"` → `"5"`). Rows are zero-copy slices of one shared
+/// buffer.
+pub fn record_batch_to_line_delimited_json(
+    batch: &RecordBatch,
+    compact_decimals: bool,
+) -> Result<Vec<Bytes>, ArrowError> {
+    let transformed = decimal_arb_columns_as_text(batch, compact_decimals)?;
 
     let mut json_buffer = Vec::new();
     let mut writer = LineDelimitedWriter::new(&mut json_buffer);
@@ -68,11 +76,47 @@ mod tests {
     use streamling_common::types::decimal_arb::DecimalArbArrayBuilder;
 
     fn rows(batch: &RecordBatch) -> Vec<String> {
-        record_batch_to_line_delimited_json(batch)
+        rows_with(batch, false)
+    }
+
+    fn rows_with(batch: &RecordBatch, compact: bool) -> Vec<String> {
+        record_batch_to_line_delimited_json(batch, compact)
             .unwrap()
             .iter()
             .map(|row| String::from_utf8(row.to_vec()).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn compact_decimals_drop_fractional_trailing_zeros() {
+        use arrow::array::StructArray;
+        let amount = DecimalArbType::field("amount", 100, 18, true).unwrap();
+        let values = ["5", "1.5", "1000", "0.123456789012345678", "0"];
+        let mut builder =
+            DecimalArbArrayBuilder::with_capacity(values.len(), "amount", 100, 18).unwrap();
+        for v in values {
+            builder.append_str(v).unwrap();
+        }
+        let amounts: ArrayRef = Arc::new(builder.finish().into_inner().0);
+        let structs = StructArray::new(vec![amount.clone()].into(), vec![amounts.clone()], None);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                amount,
+                Field::new("s", structs.data_type().clone(), false),
+            ])),
+            vec![amounts, Arc::new(structs)],
+        )
+        .unwrap();
+        let expected: Vec<String> = values
+            .iter()
+            .map(|v| format!(r#"{{"amount":"{v}","s":{{"amount":"{v}"}}}}"#))
+            .collect();
+        assert_eq!(rows_with(&batch, true), expected);
+        assert_eq!(
+            rows(&batch)[0],
+            r#"{"amount":"5.000000000000000000","s":{"amount":"5.000000000000000000"}}"#,
+            "the default keeps the column scale"
+        );
     }
 
     #[test]

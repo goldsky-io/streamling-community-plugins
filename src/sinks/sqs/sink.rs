@@ -233,10 +233,11 @@ impl SinkPlugin for SqsSink {
             PluginError::Internal("max_message_bytes is not initialized".to_string())
         })?;
 
-        let json_rows =
-            record_batch_json::record_batch_to_line_delimited_json(&batch).map_err(|e| {
-                PluginError::Internal(format!("failed to convert batch to JSON: {}", e))
-            })?;
+        let json_rows = record_batch_json::record_batch_to_line_delimited_json(
+            &batch,
+            self.config.compact_decimals,
+        )
+        .map_err(|e| PluginError::Internal(format!("failed to convert batch to JSON: {}", e)))?;
 
         let rows: Vec<String> = json_rows
             .into_iter()
