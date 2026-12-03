@@ -45,3 +45,7 @@ sinks:
     # Lower the per-message byte budget to match a queue whose
     # MaximumMessageSize is below the 1 MiB AWS default:
     # max_message_bytes: 262144
+    #
+    # Write decimal values without fractional trailing zeros ("5", not
+    # "5.000000000000000000"):
+    # compact_decimals: true

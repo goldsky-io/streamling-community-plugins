@@ -120,6 +120,40 @@ mod tests {
     }
 
     #[test]
+    fn compact_decimals_handle_negatives_nulls_and_lists() {
+        use arrow::array::ListArray;
+        use arrow::buffer::OffsetBuffer;
+        let amount = DecimalArbType::field("amount", 100, 18, true).unwrap();
+        let mut builder = DecimalArbArrayBuilder::with_capacity(3, "amount", 100, 18).unwrap();
+        builder.append_str("-1.5").unwrap();
+        builder.append_null();
+        builder.append_str("-0").unwrap();
+        let amounts: ArrayRef = Arc::new(builder.finish().into_inner().0);
+        let lists = ListArray::new(
+            Arc::new(amount.clone()),
+            OffsetBuffer::from_lengths([3, 0, 0]),
+            amounts.clone(),
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                amount,
+                Field::new("l", lists.data_type().clone(), false),
+            ])),
+            vec![amounts, Arc::new(lists)],
+        )
+        .unwrap();
+        assert_eq!(
+            rows_with(&batch, true),
+            [
+                r#"{"amount":"-1.5","l":["-1.5",null,"0"]}"#,
+                r#"{"l":[]}"#,
+                r#"{"amount":"0","l":[]}"#
+            ]
+        );
+    }
+
+    #[test]
     fn decimal_arb_columns_print_exact_decimal_text() {
         let field = DecimalArbType::field("amount", 80, 2, true).unwrap();
         let mut builder = DecimalArbArrayBuilder::with_capacity(2, "amount", 80, 2).unwrap();
