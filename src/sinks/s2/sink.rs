@@ -321,7 +321,7 @@ impl S2Sink {
     async fn process_batch_inner(&self, batch: RecordBatch) -> Result<(), PluginError> {
         let ops = dbz_ops_from_batch(&batch)?;
         let payload = without_op_column(&batch)?;
-        let json_rows = record_batch_json::record_batch_to_line_delimited_json(&payload)
+        let json_rows = record_batch_json::record_batch_to_line_delimited_json(&payload, false)
             .map_err(|e| PluginError::Internal(format!("failed to convert batch to JSON: {e}")))?;
         let total = json_rows.len();
         let records = append_records_from_json_rows(json_rows, &ops)?;

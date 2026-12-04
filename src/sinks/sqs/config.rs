@@ -18,6 +18,8 @@ pub struct SqsSinkConfig {
     pub region: Option<String>,
     pub endpoint_url: Option<String>,
     pub assume_role: Option<AssumeRoleConfig>,
+    /// Write `decimal_arb` values without fractional trailing zeros.
+    pub compact_decimals: bool,
 }
 
 impl SqsSinkConfig {
@@ -67,6 +69,7 @@ impl SqsSinkConfig {
             region,
             endpoint_url: opts.lookup_non_empty("endpoint_url"),
             assume_role,
+            compact_decimals: opts.get_parsed_or("compact_decimals", false)?,
         })
     }
 }
@@ -208,6 +211,17 @@ mod tests {
     fn external_id_without_role_is_ignored() {
         let config = parse(&[("external_id", "tenant:abc")]).unwrap();
         assert_eq!(config.assume_role, None);
+    }
+
+    #[test]
+    fn compact_decimals_parses_a_bool_and_defaults_to_false() {
+        assert!(!parse(&[]).unwrap().compact_decimals);
+        assert!(
+            parse(&[("compact_decimals", "true")])
+                .unwrap()
+                .compact_decimals
+        );
+        assert!(parse(&[("compact_decimals", "yes")]).is_err());
     }
 
     #[test]

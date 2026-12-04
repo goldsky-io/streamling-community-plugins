@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, FixedSizeListArray, LargeBinaryArray, LargeListArray, ListArray,
-    MapArray, StructArray,
+    MapArray, StringArray, StructArray,
 };
 use arrow_schema::{ArrowError, DataType, Field};
 use streamling_common::types::decimal_arb::{DecimalArbArray, DecimalArbType};
@@ -43,15 +43,41 @@ pub(crate) fn decimal_arb_text(field: &Field, array: &ArrayRef) -> Result<ArrayR
     Ok(Arc::new(values.to_string_array().map_err(|e| err(&e))?))
 }
 
+/// `text` (a plain, non-exponent decimal) without fractional trailing zeros
+/// or a bare point: `5.000` → `5`, `1.500` → `1.5`; `1000` stays.
+pub(crate) fn compact_decimal_text(text: &str) -> &str {
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        text
+    }
+}
+
+fn compact_text_array(text: &ArrayRef) -> ArrayRef {
+    let text = text.as_string::<i32>();
+    Arc::new(
+        text.iter()
+            .map(|v| v.map(compact_decimal_text))
+            .collect::<StringArray>(),
+    )
+}
+
 /// Rewrites every `decimal_arb` leaf of `(field, array)`, top-level or nested
 /// in structs, lists and maps, to Utf8 decimal text. Columns without one are
-/// returned unchanged.
+/// returned unchanged. `compact` drops fractional trailing zeros (the sinks'
+/// `compact_decimals` option).
 pub(crate) fn decimal_arb_leaves_as_text(
     field: &Field,
     array: &ArrayRef,
+    compact: bool,
 ) -> Result<(Field, ArrayRef), ArrowError> {
     if DecimalArbType::is_decimal_arb_field(field) {
         let text = decimal_arb_text(field, array)?;
+        let text = if compact {
+            compact_text_array(&text)
+        } else {
+            text
+        };
         return Ok((
             Field::new(field.name(), DataType::Utf8, field.is_nullable()),
             text,
@@ -61,7 +87,7 @@ pub(crate) fn decimal_arb_leaves_as_text(
         return Ok((field.clone(), array.clone()));
     }
     let child = |c: &Arc<Field>, values: &ArrayRef| {
-        decimal_arb_leaves_as_text(c, values).map(|(f, v)| (Arc::new(f), v))
+        decimal_arb_leaves_as_text(c, values, compact).map(|(f, v)| (Arc::new(f), v))
     };
     let array: ArrayRef = match field.data_type() {
         DataType::Struct(children) => {
