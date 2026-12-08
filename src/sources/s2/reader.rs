@@ -1,7 +1,7 @@
 //! Per-stream background readers over long-lived S2 read sessions.
 //!
 //! Each active stream gets one task that tails the stream via
-//! `S2Stream::read_session` (the SDK resumes the session transparently on
+//! `S2Stream::read_batch_session` (the SDK resumes the session transparently on
 //! retryable errors; the task reopens it with backoff otherwise) and pushes
 //! record batches into a bounded channel — when the channel is full the task
 //! stops pulling from S2, giving natural backpressure. With `stream_prefix`,
@@ -11,10 +11,8 @@
 
 use crate::sources::s2::config::{S2SourceConfig, StartPosition};
 use crate::sources::s2::convert::SourceRecord;
-use futures::StreamExt;
-use s2_sdk::types::{
-    ListStreamsInput, ReadFrom, ReadInput, ReadStart, StreamName, StreamNamePrefix,
-};
+use s2_sdk::error::ReadError;
+use s2_sdk::types::{ListStreamsInput, ReadBatch, ReadInput, ReadStart, StreamName};
 use s2_sdk::{S2Basin, S2Stream};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -38,17 +36,17 @@ const STREAM_LIST_PAGE_LIMIT: usize = 1_000;
 /// names accumulated by earlier pages.
 #[derive(Debug, Default)]
 struct PrefixScan {
-    start_after: Option<StreamName>,
+    start_after: Option<String>,
     seen: BTreeSet<String>,
 }
 
 impl PrefixScan {
-    fn list_input(&self, prefix: StreamNamePrefix) -> ListStreamsInput {
+    fn list_input(&self, prefix: &str) -> ListStreamsInput {
         let input = ListStreamsInput::new()
             .with_prefix(prefix)
             .with_limit(STREAM_LIST_PAGE_LIMIT);
         match &self.start_after {
-            Some(start_after) => input.with_start_after(start_after.clone().into()),
+            Some(start_after) => input.with_start_after(start_after.clone()),
             None => input,
         }
     }
@@ -58,7 +56,7 @@ impl PrefixScan {
     fn record_page(
         &mut self,
         names: &[StreamName],
-        next_start_after: Option<StreamName>,
+        next_start_after: Option<String>,
     ) -> Option<BTreeSet<String>> {
         self.seen.extend(names.iter().map(ToString::to_string));
         if let Some(start_after) = next_start_after {
@@ -142,7 +140,7 @@ impl StreamReaders {
         let prefix = self
             .config
             .stream_prefix
-            .clone()
+            .as_deref()
             .expect("refresh_streams_page requires a stream_prefix");
         let page = self
             .basin
@@ -152,25 +150,11 @@ impl StreamReaders {
                 PluginError::Internal(format!("s2_source: failed to list streams page: {e}"))
             })?;
 
-        // Advance from the last raw item, including a deleting stream. This
-        // matches s2-sdk's list_all_streams pagination and prevents an all-
-        // deleted page from stalling the scan.
-        let next_start_after = if page.has_more {
-            Some(
-                page.values
-                    .last()
-                    .ok_or_else(|| {
-                        PluginError::Internal(
-                            "s2_source: stream listing returned an empty page with has_more=true"
-                                .to_string(),
-                        )
-                    })?
-                    .name
-                    .clone(),
-            )
-        } else {
-            None
-        };
+        // Advance from the unfiltered page, including deleting streams, so an
+        // all-deleted page does not stall the scan. `list_streams` rejects
+        // empty pages with `has_more = true` as a protocol error, so
+        // `next_start_after()` is unambiguous.
+        let next_start_after = page.next_start_after();
         // list_streams includes streams that are being deleted; the previous
         // list_all_streams call filtered them by default.
         let names: Vec<StreamName> = page
@@ -304,9 +288,37 @@ impl StreamReaders {
     }
 }
 
+/// Converts an S2 `ReadBatch` into data `SourceRecord`s, filtering out
+/// S2-internal command records (fence/trim) and returning the next sequence
+/// number to resume from (computed before filtering so command-only batches
+/// still advance the cursor).
+fn extract_data_records(
+    stream_name: &Arc<str>,
+    batch: ReadBatch,
+) -> Option<(u64, Vec<SourceRecord>)> {
+    let next_seq_num = batch.records.last()?.seq_num.saturating_add(1);
+    let records = batch
+        .records
+        .into_iter()
+        .filter(|record| !record.is_command())
+        .map(|record| SourceRecord {
+            stream: stream_name.clone(),
+            seq_num: record.seq_num,
+            timestamp: record.timestamp,
+            headers: record
+                .headers
+                .into_iter()
+                .map(|header| (header.name, header.value))
+                .collect(),
+            body: record.body,
+        })
+        .collect();
+    Some((next_seq_num, records))
+}
+
 /// Tails one stream forever, pushing record batches into the channel.
-/// Returns only when the channel is closed (source terminated) or the task
-/// is aborted.
+/// Returns only when the channel is closed (source terminated), the S2 client
+/// is closed, or the task is aborted.
 async fn read_stream(
     stream: S2Stream,
     stream_name: Arc<str>,
@@ -316,47 +328,33 @@ async fn read_stream(
 ) {
     let mut reopen_delay = REOPEN_DELAY_MIN;
     loop {
-        let input = ReadInput::new()
-            .with_start(
-                ReadStart::new()
-                    .with_from(ReadFrom::SeqNum(next_seq_num))
-                    .with_clamp_to_tail(true),
-            )
-            // Command records (fence/trim) are S2-internal control records.
-            .with_ignore_command_records(true);
+        let input = ReadInput::new(ReadStart::SeqNum(next_seq_num)).with_clamp(true);
 
-        match stream.read_session(input).await {
+        match stream.read_batch_session(input) {
             Ok(mut session) => {
                 while let Some(result) = session.next().await {
                     match result {
                         Ok(batch) => {
-                            let Some(last) = batch.records.last() else {
+                            let Some((batch_next_seq, records)) =
+                                extract_data_records(&stream_name, batch)
+                            else {
                                 continue;
                             };
-                            next_seq_num = last.seq_num.saturating_add(1);
+                            next_seq_num = batch_next_seq;
                             reopen_delay = REOPEN_DELAY_MIN;
-                            metrics
-                                .record_count("s2_source.records_read", batch.records.len() as u64);
-                            let records = batch
-                                .records
-                                .into_iter()
-                                .map(|record| SourceRecord {
-                                    stream: stream_name.clone(),
-                                    seq_num: record.seq_num,
-                                    timestamp: record.timestamp,
-                                    headers: record
-                                        .headers
-                                        .into_iter()
-                                        .map(|header| (header.name, header.value))
-                                        .collect(),
-                                    body: record.body,
-                                })
-                                .collect();
+                            if records.is_empty() {
+                                continue;
+                            }
+                            metrics.record_count("s2_source.records_read", records.len() as u64);
                             if tx.send(records).await.is_err() {
                                 return;
                             }
                         }
+                        Err(ReadError::ClientClosed(_) | ReadError::Aborted(_)) => return,
                         Err(e) => {
+                            if let Some(seq) = session.next_seq_num() {
+                                next_seq_num = seq;
+                            }
                             warn!(
                                 stream = %stream_name,
                                 error = %e,
@@ -366,7 +364,11 @@ async fn read_stream(
                         }
                     }
                 }
+                if let Some(seq) = session.next_seq_num() {
+                    next_seq_num = seq;
+                }
             }
+            Err(ReadError::ClientClosed(_) | ReadError::Aborted(_)) => return,
             Err(e) => {
                 warn!(
                     stream = %stream_name,
@@ -413,25 +415,25 @@ mod tests {
 
     #[test]
     fn prefix_scan_fetches_one_page_at_a_time_and_prunes_only_when_complete() {
-        let prefix: StreamNamePrefix = "events-".parse().expect("valid stream prefix");
+        let prefix = "events-";
         let mut scan = PrefixScan::default();
 
-        let first_input = scan.list_input(prefix.clone());
-        assert_eq!(first_input.limit, Some(STREAM_LIST_PAGE_LIMIT));
-        assert_eq!(first_input.start_after, Default::default());
+        let first_input = scan.list_input(prefix);
+        assert_eq!(first_input.limit(), Some(STREAM_LIST_PAGE_LIMIT));
+        assert_eq!(first_input.start_after(), "");
 
         let first_page = vec![stream_name("events-a"), stream_name("events-b")];
-        let completed = scan.record_page(&first_page, Some(first_page[1].clone()));
+        let completed = scan.record_page(&first_page, Some(first_page[1].to_string()));
         assert!(
             completed.is_none(),
             "a partial scan must not trigger pruning"
         );
 
-        let second_input = scan.list_input(prefix.clone());
-        assert_eq!(second_input.limit, Some(STREAM_LIST_PAGE_LIMIT));
+        let second_input = scan.list_input(prefix);
+        assert_eq!(second_input.limit(), Some(STREAM_LIST_PAGE_LIMIT));
         assert_eq!(
-            second_input.start_after,
-            first_page[1].clone().into(),
+            second_input.start_after(),
+            "events-b",
             "the next interval must resume after the prior page"
         );
 
@@ -449,8 +451,8 @@ mod tests {
         );
 
         let next_scan_input = scan.list_input(prefix);
-        assert_eq!(next_scan_input.limit, Some(STREAM_LIST_PAGE_LIMIT));
-        assert_eq!(next_scan_input.start_after, Default::default());
+        assert_eq!(next_scan_input.limit(), Some(STREAM_LIST_PAGE_LIMIT));
+        assert_eq!(next_scan_input.start_after(), "");
         assert!(
             scan.seen.is_empty(),
             "completed names must not leak into the next scan"
@@ -460,6 +462,48 @@ mod tests {
             .record_page(&[stream_name("events-c")], None)
             .expect("a one-page scan completes immediately");
         assert_eq!(next_completed, BTreeSet::from(["events-c".to_string()]));
+    }
+
+    #[test]
+    fn extract_data_records_filters_command_records_and_advances_cursor() {
+        use s2_sdk::types::{Header, SequencedRecord};
+
+        let stream_name: Arc<str> = Arc::from("events");
+        let batch = ReadBatch::new(
+            vec![
+                SequencedRecord::new(10, r#"{"id":1}"#, vec![], 1_000),
+                SequencedRecord::new(11, "token", vec![Header::new("", "fence")], 1_001),
+                SequencedRecord::new(
+                    12,
+                    10u64.to_be_bytes().to_vec(),
+                    vec![Header::new("", "trim")],
+                    1_002,
+                ),
+            ],
+            None,
+        );
+        let (next_seq, records) =
+            extract_data_records(&stream_name, batch).expect("non-empty batch");
+        assert_eq!(
+            next_seq, 13,
+            "cursor must advance past trailing command records"
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].seq_num, 10);
+
+        let command_only = ReadBatch::new(
+            vec![SequencedRecord::new(
+                13,
+                "token",
+                vec![Header::new("", "fence")],
+                1_003,
+            )],
+            None,
+        );
+        let (next_seq, records) =
+            extract_data_records(&stream_name, command_only).expect("non-empty batch");
+        assert_eq!(next_seq, 14);
+        assert!(records.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

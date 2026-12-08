@@ -54,10 +54,11 @@
 //! process_batch returns once records have been accepted by the Producer; the
 //! checkpoint marker is the durability barrier.
 //!
-//! A checkpoint marker awaits all outstanding Producer record tickets before
-//! returning, so the dispatcher only acknowledges the checkpoint after S2 has
-//! durably appended every record submitted before the marker. Termination drains
-//! pending tickets and then closes the Producer.
+//! A checkpoint marker calls `Producer::flush` on every open producer before
+//! returning, immediately cutting any partial batch (without waiting out
+//! `linger`) so the dispatcher only acknowledges the checkpoint after S2 has
+//! durably appended every record submitted before the marker. Termination
+//! closes every Producer (flushing remaining records) and closes the S2 client.
 //!
 //! Every record carries a Debezium-style `dbz.op` header with the row kind
 //! from streamling's `_gs_op` column (i→c, u→u, d→d — the same encoding as
@@ -76,17 +77,12 @@ use arrow::util::display::{ArrayFormatter, FormatOptions, array_value_to_string}
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use s2_sdk::{
-    batching::BatchingConfig,
-    producer::{Producer, ProducerConfig, RecordSubmitTicket},
-    types::{AppendRecord, AppendRetryPolicy, EnsureStreamInput, Header, RetryConfig, StreamName},
+    producer::{Producer, ProducerConfig},
+    types::{AppendRecord, AppendRetryPolicy, Header, RetryConfig, StreamName},
 };
-use std::collections::{HashMap, VecDeque};
-use std::future::Future;
-use std::num::NonZeroU32;
-use std::pin::Pin;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
 use std::time::Duration;
 use streamling_plugin::r#api::PluginStateBackendFactory;
 use streamling_plugin::api::{STREAMLING_COLUMN_NAME_OP, SupportsGracefulShutdown};
@@ -107,31 +103,44 @@ use crate::utils::s2::{DBZ_OP_HEADER, dbz_op_from_row_kind, s2_client};
 const PRODUCER_IDLE_TTL: Duration = Duration::from_secs(300);
 
 struct ProducerState {
-    producer: Producer,
-    pending: VecDeque<RecordSubmitTicket>,
+    producer: Arc<Producer>,
+    reported_acked: u64,
     last_used: tokio::time::Instant,
 }
 
 impl ProducerState {
     fn new(producer: Producer) -> Self {
         Self {
-            producer,
-            pending: VecDeque::new(),
+            producer: Arc::new(producer),
+            reported_acked: 0,
             last_used: tokio::time::Instant::now(),
         }
+    }
+
+    /// Returns records durably acknowledged since the last report for this
+    /// producer.
+    fn take_newly_acked(&mut self) -> u64 {
+        let acked = self.producer.acked_records();
+        let delta = acked.saturating_sub(self.reported_acked);
+        self.reported_acked = acked;
+        delta
     }
 }
 
 /// One producer per target stream, created lazily as template streams are
 /// first resolved. A fixed `stream` is pre-populated at initialization.
 struct SinkState {
+    /// Underlying S2 client; closed on terminate to tear down pooled
+    /// connections immediately.
+    client: s2_sdk::S2,
     /// Control-plane handle with the SDK's default (finite) retries:
     /// ensure_stream runs on the record-submit path for template streams, and
     /// unbounded retries there would wedge the sink (and with it checkpoint
     /// and terminate handling) instead of surfacing an error.
     ensure_basin: s2_sdk::S2Basin,
     /// Data-plane handle with unbounded append retries — appends must not be
-    /// dropped; the checkpoint barrier bounds the exposure.
+    /// dropped; the checkpoint barrier bounds the exposure. Derived from
+    /// `ensure_basin` via `with_retry`, sharing `client`'s HTTP/2 pool.
     producer_basin: s2_sdk::S2Basin,
     producer_config: ProducerConfig,
     ensure_stream: bool,
@@ -139,13 +148,15 @@ struct SinkState {
 }
 
 impl SinkState {
-    /// Removes and returns producers that have no pending tickets and have
-    /// not been submitted to for `PRODUCER_IDLE_TTL`.
+    /// Removes and returns producers that have no unacknowledged records and
+    /// have not been submitted to for `PRODUCER_IDLE_TTL`.
     async fn take_idle_producers(&self) -> Vec<(StreamName, ProducerState)> {
         self.producers
             .lock()
             .await
-            .extract_if(|_, p| p.pending.is_empty() && p.last_used.elapsed() >= PRODUCER_IDLE_TTL)
+            .extract_if(|_, p| {
+                p.producer.unacked_records() == 0 && p.last_used.elapsed() >= PRODUCER_IDLE_TTL
+            })
             .collect()
     }
 
@@ -157,7 +168,7 @@ impl SinkState {
         if !producers.contains_key(stream) {
             if self.ensure_stream {
                 self.ensure_basin
-                    .ensure_stream(EnsureStreamInput::new(stream.clone()))
+                    .ensure_stream(stream.clone())
                     .await
                     .map_err(|e| {
                         PluginError::Internal(format!("failed to ensure S2 stream '{stream}': {e}"))
@@ -166,7 +177,12 @@ impl SinkState {
             let producer = self
                 .producer_basin
                 .stream(stream.clone())
-                .producer(self.producer_config.clone());
+                .producer(self.producer_config.clone())
+                .map_err(|e| {
+                    PluginError::Internal(format!(
+                        "failed to open S2 Producer for stream '{stream}': {e}"
+                    ))
+                })?;
             producers.insert(stream.clone(), ProducerState::new(producer));
             info!(stream = %stream, "S2 sink opened producer for stream");
         }
@@ -263,59 +279,92 @@ impl S2Sink {
     async fn submit_records(
         &self,
         runs: Vec<(StreamName, Vec<AppendRecord>)>,
-    ) -> Result<(usize, usize), PluginError> {
+    ) -> Result<(usize, u64), PluginError> {
         let state = self.state()?;
         let mut producers = state.producers.lock().await;
 
-        let mut acknowledged_records = 0;
+        let mut acknowledged_records = 0u64;
+        let mut failed_producer: Option<(StreamName, Arc<Producer>)> = None;
         for (stream, producer_state) in producers.iter_mut() {
-            acknowledged_records +=
-                drain_ready_record_tickets(stream.as_ref(), &mut producer_state.pending)?;
+            acknowledged_records += producer_state.take_newly_acked();
+            if failed_producer.is_none() && !producer_state.producer.is_open() {
+                failed_producer = Some((stream.clone(), producer_state.producer.clone()));
+            }
+        }
+        if let Some((stream, producer)) = failed_producer {
+            drop(producers);
+            let err = producer
+                .flush()
+                .await
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "producer closed unexpectedly".to_string());
+            return Err(PluginError::Internal(format!(
+                "stream '{stream}': failed to append pending S2 Producer record: {err}"
+            )));
         }
 
         for (stream, run) in runs {
             let producer_state = state.ensure_producer(&mut producers, &stream).await?;
             producer_state.last_used = tokio::time::Instant::now();
             for record in run {
-                let ticket = producer_state.producer.submit(record).await.map_err(|e| {
+                let _ticket = producer_state.producer.submit(record).await.map_err(|e| {
                     PluginError::Internal(format!(
                         "failed to submit record to S2 Producer for stream '{}': {}",
                         stream, e
                     ))
                 })?;
-                producer_state.pending.push_back(ticket);
             }
         }
 
-        let pending_records = producers.values().map(|p| p.pending.len()).sum::<usize>();
+        let pending_records = producers
+            .values()
+            .map(|p| p.producer.unacked_records())
+            .sum::<usize>();
         Ok((pending_records, acknowledged_records))
     }
 
-    /// Takes every producer's pending tickets and awaits them all,
-    /// concurrently across streams.
-    async fn flush_pending_records(&self) -> Result<usize, PluginError> {
-        let pending: Vec<(StreamName, VecDeque<RecordSubmitTicket>)> = {
-            let mut producers = self.state()?.producers.lock().await;
+    /// Flushes every open producer concurrently so all records submitted before
+    /// the checkpoint marker are durably appended.
+    async fn flush_pending_records(&self) -> Result<u64, PluginError> {
+        let targets: Vec<(StreamName, Arc<Producer>)> = {
+            let producers = self.state()?.producers.lock().await;
             producers
-                .iter_mut()
-                .map(|(stream, producer_state)| {
-                    (stream.clone(), std::mem::take(&mut producer_state.pending))
-                })
+                .iter()
+                .map(|(stream, producer_state)| (stream.clone(), producer_state.producer.clone()))
                 .collect()
         };
 
-        // join_all, not try_join_all: the tickets were already taken from the
-        // pending queues, and cancelling a sibling stream's flush on the first
-        // error would drop its tickets un-awaited — the next flush, seeing an
-        // empty queue, would acknowledge a checkpoint whose records were never
-        // confirmed durable (the same invariant await_record_tickets upholds
-        // within one stream).
+        // join_all, not try_join_all: flush every stream to completion so a
+        // failure on one does not leave sibling streams half-flushed.
         let results =
-            futures::future::join_all(pending.into_iter().map(|(stream, tickets)| async move {
-                await_record_tickets(stream.as_ref(), tickets).await
+            futures::future::join_all(targets.into_iter().map(|(stream, producer)| async move {
+                producer.flush().await.map_err(|e| {
+                    PluginError::Internal(format!(
+                        "stream '{stream}': failed to flush S2 Producer: {e}"
+                    ))
+                })
             }))
             .await;
-        sum_or_first_error(results)
+
+        let mut flushed_records = 0u64;
+        {
+            let mut producers = self.state()?.producers.lock().await;
+            for producer_state in producers.values_mut() {
+                flushed_records += producer_state.take_newly_acked();
+            }
+        }
+
+        let mut first_error = None;
+        for result in results {
+            if let Err(e) = result {
+                first_error = first_error.or(Some(e));
+            }
+        }
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+        Ok(flushed_records)
     }
 
     async fn process_batch_inner(&self, batch: RecordBatch) -> Result<(), PluginError> {
@@ -331,7 +380,7 @@ impl S2Sink {
         self.metrics
             .record_count("s2_sink.records_submitted", total as u64);
         self.metrics
-            .record_count("s2_sink.records_acknowledged", acknowledged_records as u64);
+            .record_count("s2_sink.records_acknowledged", acknowledged_records);
         self.metrics
             .record_gauge("s2_sink.pending_records", pending_records as u64);
 
@@ -356,7 +405,7 @@ impl S2Sink {
             flush_started_at.elapsed(),
         );
         self.metrics
-            .record_count("s2_sink.records_acknowledged", flushed_records as u64);
+            .record_count("s2_sink.records_acknowledged", flushed_records);
         self.metrics.record_gauge("s2_sink.pending_records", 0);
 
         // The flush above emptied every pending queue, so this is a safe
@@ -389,9 +438,9 @@ impl S2Sink {
 /// Sums successful counts, deferring the first error until every result has
 /// been consumed — partial failures must not short-circuit siblings.
 fn sum_or_first_error(
-    results: impl IntoIterator<Item = Result<usize, PluginError>>,
-) -> Result<usize, PluginError> {
-    let mut total = 0;
+    results: impl IntoIterator<Item = Result<u64, PluginError>>,
+) -> Result<u64, PluginError> {
+    let mut total = 0u64;
     let mut first_error = None;
     for result in results {
         match result {
@@ -437,24 +486,22 @@ impl SupportsGracefulShutdown for S2Sink {
             state.producers.lock().await.drain().collect();
 
         let results = futures::future::join_all(producers.into_iter().map(
-            |(stream, producer_state)| async move {
-                let flushed = await_record_tickets(stream.as_ref(), producer_state.pending).await;
+            |(stream, mut producer_state)| async move {
                 let closed = producer_state.producer.close().await.map_err(|e| {
                     PluginError::Internal(format!(
                         "stream '{}': failed to close S2 Producer: {}",
                         stream, e
                     ))
                 });
-                (flushed, closed)
+                let flushed = producer_state.take_newly_acked();
+                closed.map(|()| flushed)
             },
         ))
         .await;
 
-        let flushed_records = sum_or_first_error(
-            results
-                .into_iter()
-                .flat_map(|(flushed, closed)| [flushed, closed.map(|()| 0)]),
-        )?;
+        state.client.close();
+
+        let flushed_records = sum_or_first_error(results)?;
 
         info!(
             stream_id = %self.stream_id,
@@ -474,33 +521,29 @@ impl SinkPlugin for S2Sink {
                 // must not be dropped, and the checkpoint barrier bounds the
                 // exposure. Control-plane calls (ensure_stream) keep the
                 // SDK's finite default so failures surface instead of
-                // wedging the submit path.
-                let data_client = s2_client(
+                // wedging the submit path. Both handles share one HTTP/2
+                // connection pool via `S2Basin::with_retry`.
+                let client = s2_client(
                     self.access_token.clone(),
                     self.config.request_timeout,
                     self.config.endpoints.clone(),
-                    Some(
+                )?;
+                let ensure_basin = client.basin(self.config.basin.clone());
+                let producer_basin = ensure_basin
+                    .with_retry(
                         RetryConfig::new()
-                            .with_max_attempts(
-                                NonZeroU32::new(u32::MAX).expect("u32::MAX is nonzero"),
-                            )
+                            .with_max_attempts(u32::MAX)
                             .with_min_base_delay(Duration::from_millis(250))
                             .with_max_base_delay(Duration::from_secs(15))
                             .with_append_retry_policy(AppendRetryPolicy::All),
-                    ),
-                )?;
-                let control_client = s2_client(
-                    self.access_token.clone(),
-                    self.config.request_timeout,
-                    self.config.endpoints.clone(),
-                    None,
-                )?;
+                    )
+                    .map_err(|e| PluginError::Internal(format!("invalid S2 retry config: {e}")))?;
 
-                let batching = BatchingConfig::new().with_linger(self.config.linger);
                 let state = SinkState {
-                    ensure_basin: control_client.basin(self.config.basin.clone()),
-                    producer_basin: data_client.basin(self.config.basin.clone()),
-                    producer_config: ProducerConfig::new().with_batching(batching),
+                    client,
+                    ensure_basin,
+                    producer_basin,
+                    producer_config: ProducerConfig::new().with_linger(self.config.linger),
                     ensure_stream: self.config.ensure_stream,
                     producers: Mutex::new(HashMap::new()),
                 };
@@ -713,101 +756,16 @@ pub(crate) fn append_records_from_json_rows(
         .zip(ops)
         .map(|(row, op)| {
             let row_len = row.len();
-            AppendRecord::new(row)
-                .map_err(|e| {
-                    PluginError::Internal(format!(
-                        "failed to build S2 AppendRecord (row {} bytes): {}",
-                        row_len, e
-                    ))
-                })?
-                .with_headers([Header::new(DBZ_OP_HEADER, *op)])
-                .map_err(|e| {
-                    PluginError::Internal(format!("failed to set S2 record header: {}", e))
-                })
+            let record = AppendRecord::new(row).with_headers([Header::new(DBZ_OP_HEADER, *op)]);
+            record.validate().map_err(|e| {
+                PluginError::Internal(format!(
+                    "failed to build S2 AppendRecord (row {} bytes): {}",
+                    row_len, e
+                ))
+            })?;
+            Ok(record)
         })
         .collect()
-}
-
-fn drain_ready_record_tickets(
-    stream_id: &str,
-    tickets: &mut VecDeque<RecordSubmitTicket>,
-) -> Result<usize, PluginError> {
-    let waker = futures::task::noop_waker_ref();
-    let mut cx = Context::from_waker(waker);
-    let mut acknowledged = 0;
-    let mut last_seq_num = None;
-
-    while let Some(ticket) = tickets.front_mut() {
-        match Future::poll(Pin::new(ticket), &mut cx) {
-            Poll::Ready(Ok(ack)) => {
-                acknowledged += 1;
-                last_seq_num = Some(ack.seq_num);
-                tickets.pop_front();
-            }
-            Poll::Ready(Err(e)) => {
-                // Pop the completed ticket: leaving it queued would wedge the
-                // drain, and its oneshot panics if polled again.
-                tickets.pop_front();
-                return Err(PluginError::Internal(format!(
-                    "stream '{}': failed to append pending S2 Producer record: {}",
-                    stream_id, e
-                )));
-            }
-            Poll::Pending => {
-                break;
-            }
-        }
-    }
-
-    if acknowledged > 0 {
-        debug!(
-            stream_id = %stream_id,
-            acknowledged_records = acknowledged,
-            pending_records = tickets.len(),
-            ?last_seq_num,
-            "Drained acknowledged S2 Producer tickets"
-        );
-    }
-
-    Ok(acknowledged)
-}
-
-async fn await_record_tickets(
-    stream_id: &str,
-    tickets: VecDeque<RecordSubmitTicket>,
-) -> Result<usize, PluginError> {
-    let total = tickets.len();
-    let mut last_seq_num = None;
-    let mut first_error = None;
-
-    // Await every ticket even after a failure: returning early would drop
-    // the remaining tickets un-awaited, and the next flush — seeing an empty
-    // pending queue — would acknowledge a checkpoint whose records were
-    // never confirmed durable.
-    for ticket in tickets {
-        match ticket.await {
-            Ok(ack) => last_seq_num = Some(ack.seq_num),
-            Err(e) => {
-                first_error = first_error.or_else(|| {
-                    Some(PluginError::Internal(format!(
-                        "stream '{}': failed to append pending S2 Producer record: {}",
-                        stream_id, e
-                    )))
-                });
-            }
-        }
-    }
-    if let Some(e) = first_error {
-        return Err(e);
-    }
-
-    debug!(
-        stream_id = %stream_id,
-        records = total,
-        ?last_seq_num,
-        "S2 Producer records acknowledged"
-    );
-    Ok(total)
 }
 
 #[cfg(test)]
@@ -832,8 +790,8 @@ mod tests {
         let records = append_records_from_json_rows(rows, &["c", "c"]).expect("convert rows");
 
         assert_eq!(records.len(), 2);
-        assert_eq!(records[0].body(), br#"{"id":1}"#);
-        assert_eq!(records[1].body(), br#"{"id":2}"#);
+        assert_eq!(records[0].body().as_ref(), br#"{"id":1}"#);
+        assert_eq!(records[1].body().as_ref(), br#"{"id":2}"#);
     }
 
     #[test]
@@ -971,6 +929,7 @@ mod tests {
         let s2 = S2::new(S2Config::new("token")).expect("offline client");
         let basin: BasinName = "test-basin".parse().expect("valid basin");
         let state = SinkState {
+            client: s2.clone(),
             ensure_basin: s2.basin(basin.clone()),
             producer_basin: s2.basin(basin),
             producer_config: ProducerConfig::new(),

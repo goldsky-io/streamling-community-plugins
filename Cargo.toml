@@ -70,12 +70,10 @@ aws-credential-types = "1"
 aws-types = "1"
 
 # S2 (s2.dev) sink & source
-s2-sdk = "0.31.9"
-# rustls is a direct dep so the S2 sink can install the aws-lc-rs CryptoProvider
-# at startup. s2-sdk pulls rustls in via its default feature; we want to be
-# explicit because more than one TLS-using crate is linked (aws-smithy-http-client
-# also uses aws-lc-rs) and rustls 0.23 requires an explicit provider when more
-# than one is present.
+s2-sdk = "0.55.0"
+# rustls is a direct dep so postgres_cdc (embedded etl) can install the
+# aws-lc-rs CryptoProvider at startup when multiple TLS-using crates are
+# linked (rustls 0.23 requires an explicit process default in that case).
 rustls = { version = "0.23", features = ["aws-lc-rs"] }
 
 # Iceberg sink & source. 0.10 is the first iceberg-rust release on Arrow 58
@@ -103,9 +101,9 @@ aws-smithy-http-client = { version = "1", features = ["test-util"] }
 aws-smithy-types = "1"
 http = "1"
 regex = "1.11.1"
-s2-testcontainers = "0.39.1"
+s2-testcontainers = "0.55.0"
 streamling-e2e = "0.5.0"
-testcontainers = "0.27.3"
+testcontainers = "0.28.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 # e2e tests print plugin/etl logs (captured; shown on failure).
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

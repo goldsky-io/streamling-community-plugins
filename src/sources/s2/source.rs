@@ -68,6 +68,7 @@ impl RecvState {
 }
 
 struct RunningState {
+    client: s2_sdk::S2,
     readers: Arc<StreamReaders>,
     recv: Mutex<RecvState>,
     /// Position snapshots per checkpoint epoch, persisted on finalize.
@@ -132,6 +133,7 @@ impl SupportsGracefulShutdown for S2Source {
                 task.abort();
             }
             inner.readers.shutdown().await;
+            inner.client.close();
             inner.recv.lock().await.rx.close();
         }
         info!("s2_source terminated");
@@ -151,7 +153,6 @@ impl SourcePlugin for S2Source {
                     self.access_token.clone(),
                     Duration::from_millis(self.config.request_timeout_ms),
                     self.config.endpoints.clone(),
-                    None,
                 )?;
 
                 let (tx, rx) = tokio::sync::mpsc::channel(MAX_BUFFERED_BATCHES);
@@ -173,6 +174,7 @@ impl SourcePlugin for S2Source {
                     "s2_source initialized successfully"
                 );
                 Ok(RunningState {
+                    client: s2,
                     readers,
                     recv: Mutex::new(RecvState {
                         rx,

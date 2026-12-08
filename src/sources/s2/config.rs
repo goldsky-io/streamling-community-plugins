@@ -4,7 +4,7 @@
 use crate::sources::s2::convert::{OnMalformed, OutputMode, parse_field_specs};
 use crate::utils::plugin_options::PluginOptions;
 use crate::utils::s2::optional_endpoints;
-use s2_sdk::types::{BasinName, S2Endpoints, StreamName, StreamNamePrefix};
+use s2_sdk::types::{BasinName, ListStreamsInput, S2Endpoints, StreamName};
 use std::collections::BTreeSet;
 use std::num::{NonZeroU64, NonZeroUsize};
 use streamling_plugin::PluginError;
@@ -21,7 +21,7 @@ pub struct S2SourceConfig {
     /// Exact streams to read (from `streams`), deduplicated.
     pub streams: Vec<StreamName>,
     /// Read every stream with this prefix; refreshed periodically.
-    pub stream_prefix: Option<StreamNamePrefix>,
+    pub stream_prefix: Option<String>,
     /// S2-compatible endpoint override (e.g. s2-lite).
     pub endpoints: Option<S2Endpoints>,
     pub start_position: StartPosition,
@@ -106,7 +106,15 @@ pub fn parse_config(opts: &PluginOptions) -> Result<S2SourceConfig, PluginError>
     let prefix = opts.get_or("stream_prefix", "");
     let stream_prefix = match prefix.trim() {
         "" => None,
-        p => Some(opts.parse_value("stream_prefix", p)?),
+        p => {
+            ListStreamsInput::new()
+                .with_prefix(p)
+                .validate()
+                .map_err(|e| {
+                    PluginError::Internal(format!("s2_source: invalid stream_prefix '{p}': {e}"))
+                })?;
+            Some(p.to_string())
+        }
     };
     if streams.is_empty() && stream_prefix.is_none() {
         return Err(PluginError::Internal(
@@ -125,7 +133,9 @@ pub fn parse_config(opts: &PluginOptions) -> Result<S2SourceConfig, PluginError>
         update_streams_interval_secs: opts
             .get_parsed::<NonZeroU64>("update_streams_interval_secs", "60")?
             .get(),
-        request_timeout_ms: opts.get_parsed("request_timeout_ms", "5000")?,
+        request_timeout_ms: opts
+            .get_parsed::<NonZeroU64>("request_timeout_ms", "5000")?
+            .get(),
     })
 }
 
@@ -274,5 +284,27 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.to_string().contains("batch_size"));
+    }
+
+    #[test]
+    fn zero_request_timeout_is_an_error() {
+        let err = parse_config(&options(&[
+            ("basin", "my-basin"),
+            ("streams", "events"),
+            ("request_timeout_ms", "0"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("request_timeout_ms"));
+    }
+
+    #[test]
+    fn invalid_stream_prefix_is_an_error() {
+        let too_long = "a".repeat(254);
+        let err = parse_config(&options(&[
+            ("basin", "my-basin"),
+            ("stream_prefix", &too_long),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("stream_prefix"), "got {err}");
     }
 }

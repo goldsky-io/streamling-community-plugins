@@ -4,6 +4,7 @@
 use crate::utils::plugin_options::PluginOptions;
 use crate::utils::s2::optional_endpoints;
 use s2_sdk::types::{BasinName, S2Endpoints, StreamName};
+use std::num::NonZeroU64;
 use std::time::Duration;
 use streamling_plugin::PluginError;
 
@@ -40,7 +41,10 @@ pub(crate) fn parse_config(opts: &PluginOptions) -> Result<S2SinkConfig, PluginE
         basin: opts.parse_value("basin", &opts.get("basin")?)?,
         target: stream_target_from_options(opts)?,
         ensure_stream: opts.get_parsed("ensure_stream", "true")?,
-        request_timeout: Duration::from_millis(opts.get_parsed("request_timeout_ms", "5000")?),
+        request_timeout: Duration::from_millis(
+            opts.get_parsed::<NonZeroU64>("request_timeout_ms", "5000")?
+                .get(),
+        ),
         linger: Duration::from_millis(opts.get_parsed("linger_ms", "5")?),
         endpoints: optional_endpoints(opts)?,
     })
@@ -139,6 +143,7 @@ mod tests {
             ("basin", "NOT-A-BASIN"),
             ("ensure_stream", "nope"),
             ("request_timeout_ms", "fast"),
+            ("request_timeout_ms", "0"),
             ("linger_ms", "-1"),
             ("endpoint", "not a url"),
         ] {
