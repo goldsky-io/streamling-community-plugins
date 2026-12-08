@@ -81,15 +81,15 @@ use s2_sdk::{
     types::{AppendRecord, AppendRetryPolicy, Header, RetryConfig, StreamName},
 };
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use streamling_plugin::r#api::PluginStateBackendFactory;
 use streamling_plugin::api::{STREAMLING_COLUMN_NAME_OP, SupportsGracefulShutdown};
 use streamling_plugin::r#async::PluginAsyncRuntimeObj;
 use streamling_plugin::ffi::PluginMetricsRecorder;
 use streamling_plugin::{CheckpointEpoch, PluginError, PluginInitializationError, SinkPlugin};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::OnceCell;
 use tracing::{debug, info, warn};
 
 use crate::sinks::s2::config::{S2SinkConfig, Segment, StreamTarget, parse_config};
@@ -148,45 +148,62 @@ struct SinkState {
 }
 
 impl SinkState {
-    /// Removes and returns producers that have no unacknowledged records and
-    /// have not been submitted to for `PRODUCER_IDLE_TTL`.
-    async fn take_idle_producers(&self) -> Vec<(StreamName, ProducerState)> {
+    fn lock_producers(&self) -> MutexGuard<'_, HashMap<StreamName, ProducerState>> {
         self.producers
             .lock()
-            .await
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Removes and returns producers that have no unacknowledged records and
+    /// have not been submitted to for `PRODUCER_IDLE_TTL`.
+    fn take_idle_producers(&self) -> Vec<(StreamName, ProducerState)> {
+        self.lock_producers()
             .extract_if(|_, p| {
                 p.producer.unacked_records() == 0 && p.last_used.elapsed() >= PRODUCER_IDLE_TTL
             })
             .collect()
     }
 
-    async fn ensure_producer<'a>(
-        &self,
-        producers: &'a mut HashMap<StreamName, ProducerState>,
-        stream: &StreamName,
-    ) -> Result<&'a mut ProducerState, PluginError> {
-        if !producers.contains_key(stream) {
-            if self.ensure_stream {
-                self.ensure_basin
-                    .ensure_stream(stream.clone())
-                    .await
-                    .map_err(|e| {
-                        PluginError::Internal(format!("failed to ensure S2 stream '{stream}': {e}"))
-                    })?;
+    /// Returns the producer handle for `stream`, ensuring the stream and
+    /// opening its producer lazily on first use without holding the producer
+    /// map lock across network I/O.
+    async fn ensure_producer(&self, stream: &StreamName) -> Result<Arc<Producer>, PluginError> {
+        {
+            let mut producers = self.lock_producers();
+            if let Some(producer_state) = producers.get_mut(stream) {
+                producer_state.last_used = tokio::time::Instant::now();
+                return Ok(producer_state.producer.clone());
             }
-            let producer = self
-                .producer_basin
-                .stream(stream.clone())
-                .producer(self.producer_config.clone())
-                .map_err(|e| {
-                    PluginError::Internal(format!(
-                        "failed to open S2 Producer for stream '{stream}': {e}"
-                    ))
-                })?;
-            producers.insert(stream.clone(), ProducerState::new(producer));
-            info!(stream = %stream, "S2 sink opened producer for stream");
         }
-        Ok(producers.get_mut(stream).expect("producer just ensured"))
+
+        if self.ensure_stream {
+            self.ensure_basin
+                .ensure_stream(stream.clone())
+                .await
+                .map_err(|e| {
+                    PluginError::Internal(format!("failed to ensure S2 stream '{stream}': {e}"))
+                })?;
+        }
+
+        let mut producers = self.lock_producers();
+        if let Some(producer_state) = producers.get_mut(stream) {
+            producer_state.last_used = tokio::time::Instant::now();
+            return Ok(producer_state.producer.clone());
+        }
+        let producer = self
+            .producer_basin
+            .stream(stream.clone())
+            .producer(self.producer_config.clone())
+            .map_err(|e| {
+                PluginError::Internal(format!(
+                    "failed to open S2 Producer for stream '{stream}': {e}"
+                ))
+            })?;
+        let state = ProducerState::new(producer);
+        let handle = state.producer.clone();
+        producers.insert(stream.clone(), state);
+        info!(stream = %stream, "S2 sink opened producer for stream");
+        Ok(handle)
     }
 }
 
@@ -281,18 +298,15 @@ impl S2Sink {
         runs: Vec<(StreamName, Vec<AppendRecord>)>,
     ) -> Result<(usize, u64), PluginError> {
         let state = self.state()?;
-        let mut producers = state.producers.lock().await;
 
-        let mut acknowledged_records = 0u64;
-        let mut failed_producer: Option<(StreamName, Arc<Producer>)> = None;
-        for (stream, producer_state) in producers.iter_mut() {
-            acknowledged_records += producer_state.take_newly_acked();
-            if failed_producer.is_none() && !producer_state.producer.is_open() {
-                failed_producer = Some((stream.clone(), producer_state.producer.clone()));
-            }
-        }
+        // Surface asynchronous failures on any open producer early (even when
+        // the current batch routes only to sibling streams).
+        let failed_producer = state
+            .lock_producers()
+            .iter()
+            .find(|(_, p)| !p.producer.is_open())
+            .map(|(stream, p)| (stream.clone(), p.producer.clone()));
         if let Some((stream, producer)) = failed_producer {
-            drop(producers);
             let err = producer
                 .flush()
                 .await
@@ -305,35 +319,41 @@ impl S2Sink {
         }
 
         for (stream, run) in runs {
-            let producer_state = state.ensure_producer(&mut producers, &stream).await?;
-            producer_state.last_used = tokio::time::Instant::now();
+            let producer = state.ensure_producer(&stream).await?;
             for record in run {
-                let _ticket = producer_state.producer.submit(record).await.map_err(|e| {
+                let _ticket = producer.submit(record).await.map_err(|e| {
                     PluginError::Internal(format!(
-                        "failed to submit record to S2 Producer for stream '{}': {}",
-                        stream, e
+                        "failed to submit record to S2 Producer for stream '{stream}': {e}"
                     ))
                 })?;
             }
         }
 
-        let pending_records = producers
-            .values()
-            .map(|p| p.producer.unacked_records())
-            .sum::<usize>();
+        let (pending_records, acknowledged_records) =
+            state
+                .lock_producers()
+                .values_mut()
+                .fold((0usize, 0u64), |(pending, acked), p| {
+                    (
+                        pending + p.producer.unacked_records(),
+                        acked + p.take_newly_acked(),
+                    )
+                });
         Ok((pending_records, acknowledged_records))
     }
 
     /// Flushes every open producer concurrently so all records submitted before
     /// the checkpoint marker are durably appended.
     async fn flush_pending_records(&self) -> Result<u64, PluginError> {
-        let targets: Vec<(StreamName, Arc<Producer>)> = {
-            let producers = self.state()?.producers.lock().await;
-            producers
-                .iter()
-                .map(|(stream, producer_state)| (stream.clone(), producer_state.producer.clone()))
-                .collect()
-        };
+        let state = self.state()?;
+        let targets: Vec<(StreamName, Arc<Producer>)> = state
+            .lock_producers()
+            .iter()
+            .map(|(stream, p)| (stream.clone(), p.producer.clone()))
+            .collect();
+        if targets.is_empty() {
+            return Ok(0);
+        }
 
         // join_all, not try_join_all: flush every stream to completion so a
         // failure on one does not leave sibling streams half-flushed.
@@ -346,24 +366,13 @@ impl S2Sink {
                 })
             }))
             .await;
+        results.into_iter().collect::<Result<(), _>>()?;
 
-        let mut flushed_records = 0u64;
-        {
-            let mut producers = self.state()?.producers.lock().await;
-            for producer_state in producers.values_mut() {
-                flushed_records += producer_state.take_newly_acked();
-            }
-        }
-
-        let mut first_error = None;
-        for result in results {
-            if let Err(e) = result {
-                first_error = first_error.or(Some(e));
-            }
-        }
-        if let Some(e) = first_error {
-            return Err(e);
-        }
+        let flushed_records = state
+            .lock_producers()
+            .values_mut()
+            .map(ProducerState::take_newly_acked)
+            .sum();
         Ok(flushed_records)
     }
 
@@ -413,7 +422,7 @@ impl S2Sink {
         // target keeps its single producer for the sink's lifetime.
         if matches!(self.config.target, StreamTarget::Template(_)) {
             let state = self.state()?;
-            for (stream, producer_state) in state.take_idle_producers().await {
+            for (stream, producer_state) in state.take_idle_producers() {
                 if let Err(e) = producer_state.producer.close().await {
                     warn!(stream = %stream, error = %e, "failed to close idle S2 Producer");
                 }
@@ -421,7 +430,7 @@ impl S2Sink {
             }
             self.metrics.record_gauge(
                 "s2_sink.open_producers",
-                state.producers.lock().await.len() as u64,
+                state.lock_producers().len() as u64,
             );
         }
 
@@ -432,25 +441,6 @@ impl S2Sink {
             "S2 sink flushed pending records for checkpoint marker"
         );
         Ok(())
-    }
-}
-
-/// Sums successful counts, deferring the first error until every result has
-/// been consumed — partial failures must not short-circuit siblings.
-fn sum_or_first_error(
-    results: impl IntoIterator<Item = Result<u64, PluginError>>,
-) -> Result<u64, PluginError> {
-    let mut total = 0u64;
-    let mut first_error = None;
-    for result in results {
-        match result {
-            Ok(count) => total += count,
-            Err(e) => first_error = first_error.or(Some(e)),
-        }
-    }
-    match first_error {
-        Some(e) => Err(e),
-        None => Ok(total),
     }
 }
 
@@ -482,26 +472,23 @@ impl SupportsGracefulShutdown for S2Sink {
         let Some(state) = self.state.get() else {
             return Ok(());
         };
-        let producers: Vec<(StreamName, ProducerState)> =
-            state.producers.lock().await.drain().collect();
+        let producers: Vec<(StreamName, ProducerState)> = state.lock_producers().drain().collect();
 
         let results = futures::future::join_all(producers.into_iter().map(
             |(stream, mut producer_state)| async move {
-                let closed = producer_state.producer.close().await.map_err(|e| {
+                producer_state.producer.close().await.map_err(|e| {
                     PluginError::Internal(format!(
-                        "stream '{}': failed to close S2 Producer: {}",
-                        stream, e
+                        "stream '{stream}': failed to close S2 Producer: {e}"
                     ))
-                });
-                let flushed = producer_state.take_newly_acked();
-                closed.map(|()| flushed)
+                })?;
+                Ok(producer_state.take_newly_acked())
             },
         ))
         .await;
 
         state.client.close();
 
-        let flushed_records = sum_or_first_error(results)?;
+        let flushed_records: u64 = results.into_iter().sum::<Result<u64, _>>()?;
 
         info!(
             stream_id = %self.stream_id,
@@ -552,9 +539,8 @@ impl SinkPlugin for S2Sink {
                 // the first batch. Template streams are only known per row;
                 // they are ensured and opened lazily on first use.
                 if let StreamTarget::Fixed(stream) = &self.config.target {
-                    let mut producers = state.producers.lock().await;
                     state
-                        .ensure_producer(&mut producers, stream)
+                        .ensure_producer(stream)
                         .await
                         .map_err(|e| self.with_stream_context(e))?;
                 }
@@ -939,28 +925,25 @@ mod tests {
 
         let idle: StreamName = "idle".parse().expect("valid stream");
         let active: StreamName = "active".parse().expect("valid stream");
-        {
-            let mut producers = state.producers.lock().await;
-            state
-                .ensure_producer(&mut producers, &idle)
-                .await
-                .expect("open idle producer");
-            state
-                .ensure_producer(&mut producers, &active)
-                .await
-                .expect("open active producer");
-        }
+        state
+            .ensure_producer(&idle)
+            .await
+            .expect("open idle producer");
+        state
+            .ensure_producer(&active)
+            .await
+            .expect("open active producer");
         tokio::time::advance(PRODUCER_IDLE_TTL).await;
-        {
-            let mut producers = state.producers.lock().await;
-            producers.get_mut(&active).expect("active exists").last_used =
-                tokio::time::Instant::now();
-        }
+        state
+            .lock_producers()
+            .get_mut(&active)
+            .expect("active exists")
+            .last_used = tokio::time::Instant::now();
 
-        let evicted = state.take_idle_producers().await;
+        let evicted = state.take_idle_producers();
         assert_eq!(evicted.len(), 1);
         assert_eq!(evicted[0].0.as_ref(), "idle");
-        let producers = state.producers.lock().await;
+        let producers = state.lock_producers();
         assert!(producers.contains_key(&active));
         assert!(!producers.contains_key(&idle));
     }

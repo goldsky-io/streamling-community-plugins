@@ -132,8 +132,8 @@ impl SupportsGracefulShutdown for S2Source {
             if let Some(task) = &inner.refresh_task {
                 task.abort();
             }
-            inner.readers.shutdown().await;
             inner.client.close();
+            inner.readers.shutdown().await;
             inner.recv.lock().await.rx.close();
         }
         info!("s2_source terminated");

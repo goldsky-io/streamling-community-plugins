@@ -289,19 +289,18 @@ impl StreamReaders {
 }
 
 /// Converts an S2 `ReadBatch` into data `SourceRecord`s, filtering out
-/// S2-internal command records (fence/trim) and returning the next sequence
-/// number to resume from (computed before filtering so command-only batches
-/// still advance the cursor).
-fn extract_data_records(
-    stream_name: &Arc<str>,
-    batch: ReadBatch,
-) -> Option<(u64, Vec<SourceRecord>)> {
-    let next_seq_num = batch.records.last()?.seq_num.saturating_add(1);
-    let records = batch
-        .records
-        .into_iter()
-        .filter(|record| !record.is_command())
-        .map(|record| SourceRecord {
+/// S2-internal command records (fence/trim).
+fn extract_data_records(stream_name: &Arc<str>, batch: ReadBatch) -> Vec<SourceRecord> {
+    let mut records = Vec::new();
+    let mut iter = batch.records.into_iter();
+    while let Some(record) = iter.next() {
+        if record.is_command() {
+            continue;
+        }
+        if records.is_empty() {
+            records.reserve(1 + iter.len());
+        }
+        records.push(SourceRecord {
             stream: stream_name.clone(),
             seq_num: record.seq_num,
             timestamp: record.timestamp,
@@ -311,9 +310,9 @@ fn extract_data_records(
                 .map(|header| (header.name, header.value))
                 .collect(),
             body: record.body,
-        })
-        .collect();
-    Some((next_seq_num, records))
+        });
+    }
+    records
 }
 
 /// Tails one stream forever, pushing record batches into the channel.
@@ -335,13 +334,8 @@ async fn read_stream(
                 while let Some(result) = session.next().await {
                     match result {
                         Ok(batch) => {
-                            let Some((batch_next_seq, records)) =
-                                extract_data_records(&stream_name, batch)
-                            else {
-                                continue;
-                            };
-                            next_seq_num = batch_next_seq;
                             reopen_delay = REOPEN_DELAY_MIN;
+                            let records = extract_data_records(&stream_name, batch);
                             if records.is_empty() {
                                 continue;
                             }
@@ -352,9 +346,6 @@ async fn read_stream(
                         }
                         Err(ReadError::ClientClosed(_) | ReadError::Aborted(_)) => return,
                         Err(e) => {
-                            if let Some(seq) = session.next_seq_num() {
-                                next_seq_num = seq;
-                            }
                             warn!(
                                 stream = %stream_name,
                                 error = %e,
@@ -364,6 +355,9 @@ async fn read_stream(
                         }
                     }
                 }
+                // `ReadBatchSession` advances `next_seq_num` before yielding
+                // each batch (including command-only batches) and on clamped
+                // heartbeats, and retains it after close.
                 if let Some(seq) = session.next_seq_num() {
                     next_seq_num = seq;
                 }
@@ -465,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_data_records_filters_command_records_and_advances_cursor() {
+    fn extract_data_records_filters_command_records() {
         use s2_sdk::types::{Header, SequencedRecord};
 
         let stream_name: Arc<str> = Arc::from("events");
@@ -482,12 +476,7 @@ mod tests {
             ],
             None,
         );
-        let (next_seq, records) =
-            extract_data_records(&stream_name, batch).expect("non-empty batch");
-        assert_eq!(
-            next_seq, 13,
-            "cursor must advance past trailing command records"
-        );
+        let records = extract_data_records(&stream_name, batch);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].seq_num, 10);
 
@@ -500,10 +489,7 @@ mod tests {
             )],
             None,
         );
-        let (next_seq, records) =
-            extract_data_records(&stream_name, command_only).expect("non-empty batch");
-        assert_eq!(next_seq, 14);
-        assert!(records.is_empty());
+        assert!(extract_data_records(&stream_name, command_only).is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
