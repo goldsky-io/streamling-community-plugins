@@ -70,7 +70,7 @@ aws-credential-types = "1"
 aws-types = "1"
 
 # S2 (s2.dev) sink & source
-s2-sdk = "0.55.0"
+s2-sdk = "0.56.1"
 # rustls is a direct dep so postgres_cdc (embedded etl) can install the
 # aws-lc-rs CryptoProvider at startup when multiple TLS-using crates are
 # linked (rustls 0.23 requires an explicit process default in that case).
@@ -101,7 +101,7 @@ aws-smithy-http-client = { version = "1", features = ["test-util"] }
 aws-smithy-types = "1"
 http = "1"
 regex = "1.11.1"
-s2-testcontainers = "0.55.0"
+s2-testcontainers = "0.56.1"
 streamling-e2e = "0.5.0"
 testcontainers = "0.28.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }

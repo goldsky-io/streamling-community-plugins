@@ -7554,13 +7554,12 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "s2-api"
-version = "0.55.0"
+version = "0.56.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8095c363230e7d85782d1639ea94690ed892b4543ece81ae048a7cb40802fa78"
+checksum = "8f1fef130b41b28c63e28f52fb3a78da74f475ed97df5866cc99063cff5a3348"
 dependencies = [
  "base64ct",
  "bytes",
- "flate2",
  "futures-core",
  "http 1.4.1",
  "itertools 0.15.0",
@@ -7578,9 +7577,9 @@ dependencies = [
 
 [[package]]
 name = "s2-common"
-version = "0.55.0"
+version = "0.56.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e58e4d23b88af4796ca149254d4f01e60e6ed107e719486d9f6f878863042f0"
+checksum = "bef9b101bed59543c56e9728ccd4ba0e621fb0e35221892f06a4703f1ab997b4"
 dependencies = [
  "base64ct",
  "bytes",
@@ -7597,14 +7596,13 @@ dependencies = [
 
 [[package]]
 name = "s2-sdk"
-version = "0.55.0"
+version = "0.56.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5630e636e9dec38807225cf043aa34b9a47a43d932ac83e1d51b0a5160748fa7"
+checksum = "006e39906471035e21a52cbe575bfb37f6d6715388979fadb1b22e210af8e442"
 dependencies = [
  "async-stream",
  "base64ct",
  "bytes",
- "flate2",
  "futures-core",
  "futures-util",
  "h2",
@@ -7630,14 +7628,13 @@ dependencies = [
  "tracing",
  "urlencoding",
  "uuid",
- "zstd 0.14.5",
 ]
 
 [[package]]
 name = "s2-testcontainers"
-version = "0.55.0"
+version = "0.56.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12c8851aeeb3b1ee284a1154066bddcf956a53c3876aab8761abb3233682113c"
+checksum = "85cdff2c826c2577a70dbd5bee6a999da1db50e3b75b457032f37c353ce0e486"
 dependencies = [
  "s2-sdk",
  "testcontainers",
