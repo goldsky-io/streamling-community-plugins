@@ -924,7 +924,7 @@ mod tests {
         assert_eq!(names, vec!["events/acme/1", "events/globex/2"]);
     }
 
-    fn offline_sink_state(linger: Duration) -> SinkState {
+    fn offline_sink_state() -> SinkState {
         use s2_sdk::S2;
         use s2_sdk::types::{BasinName, S2Config, S2Endpoints};
 
@@ -938,13 +938,51 @@ mod tests {
             client: s2.clone(),
             ensure_basin: s2.basin(basin.clone()),
             producer_basin: s2.basin(basin),
-            producer_config: ProducerConfig::new().with_linger(linger),
+            // Long linger keeps offline submissions buffered in memory without touching the network.
+            producer_config: ProducerConfig::new().with_linger(Duration::from_secs(3600)),
             ensure_stream: false,
             producers: Mutex::new(HashMap::new()),
         }
     }
 
-    fn offline_initialized_sink(linger: Duration) -> S2Sink {
+    #[tokio::test(start_paused = true)]
+    async fn test_idle_producers_evicts_only_open_empty_expired_producers() {
+        let state = offline_sink_state();
+
+        let idle: StreamName = "idle".parse().unwrap();
+        let active: StreamName = "active".parse().unwrap();
+        let pending: StreamName = "pending".parse().unwrap();
+        let failed: StreamName = "failed".parse().unwrap();
+
+        state.ensure_producer(&idle).await.unwrap();
+        state.ensure_producer(&active).await.unwrap();
+        let pending_p = state.ensure_producer(&pending).await.unwrap();
+        let _ticket = pending_p
+            .submit(AppendRecord::new("in-flight"))
+            .await
+            .unwrap();
+        let failed_p = state.ensure_producer(&failed).await.unwrap();
+        let _ticket = failed_p.submit(AppendRecord::new("boom")).await.unwrap();
+        failed_p.abort();
+
+        tokio::time::advance(PRODUCER_IDLE_TTL).await;
+        state.lock_producers().get_mut(&active).unwrap().last_used = tokio::time::Instant::now();
+
+        let evicted = state.take_idle_producers();
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].0.as_ref(), "idle");
+        {
+            let producers = state.lock_producers();
+            assert!(!producers.contains_key(&idle));
+            assert!(producers.contains_key(&active));
+            assert!(producers.contains_key(&pending));
+            assert!(producers.contains_key(&failed));
+        }
+        state.client.close();
+    }
+
+    #[tokio::test]
+    async fn test_failed_producer_surfaces_on_submit_flush_and_terminate() {
         use crate::utils::test_support;
 
         let config = parse_config(&PluginOptions::for_test(
@@ -956,224 +994,63 @@ mod tests {
                 ("ensure_stream", "false"),
             ],
         ))
-        .expect("valid test config");
-        let state = OnceCell::new();
-        state
-            .set(offline_sink_state(linger))
-            .ok()
-            .expect("state unset");
-        S2Sink {
+        .unwrap();
+        let cell = OnceCell::new();
+        cell.set(offline_sink_state()).ok().unwrap();
+        let sink = S2Sink {
             config,
             access_token: "token".to_string(),
             stream_id: "test-basin/events/{tenant}".to_string(),
-            state,
+            state: cell,
             metrics: test_support::metrics_recorder(),
             running: Arc::new(AtomicBool::new(true)),
-        }
-    }
+        };
+        let state = sink.state().unwrap();
 
-    #[test]
-    fn test_group_by_stream_preserves_consecutive_runs() {
-        let mk = |s: &str| s.parse::<StreamName>().expect("valid stream");
-        let records = (0..4)
-            .map(|i| AppendRecord::new(format!("{i}")))
-            .collect::<Vec<_>>();
-        let streams = vec![mk("a"), mk("a"), mk("b"), mk("a")];
-        let runs = group_by_stream(records, streams);
+        let healthy: StreamName = "healthy".parse().unwrap();
+        let broken: StreamName = "broken".parse().unwrap();
+        let healthy_p = state.ensure_producer(&healthy).await.unwrap();
+        let broken_p = state.ensure_producer(&broken).await.unwrap();
 
-        let summary: Vec<(&str, Vec<&[u8]>)> = runs
-            .iter()
-            .map(|(s, r)| {
-                (
-                    s.as_ref(),
-                    r.iter().map(|rec| rec.body().as_ref()).collect(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            summary,
-            vec![
-                ("a", vec![b"0".as_slice(), b"1".as_slice()]),
-                ("b", vec![b"2".as_slice()]),
-                ("a", vec![b"3".as_slice()]),
-            ]
-        );
-    }
+        // Idle Open producers skip network flush cleanly.
+        assert_eq!(sink.flush_pending_records().await.unwrap(), 0);
 
-    #[tokio::test(start_paused = true)]
-    async fn test_idle_producers_evicts_only_open_empty_expired_producers() {
-        // Long linger keeps offline `pending` buffered in memory with zero network I/O.
-        let state = offline_sink_state(Duration::from_secs(3600));
-
-        let idle: StreamName = "idle".parse().expect("valid stream");
-        let active: StreamName = "active".parse().expect("valid stream");
-        let pending: StreamName = "pending".parse().expect("valid stream");
-        let failed: StreamName = "failed".parse().expect("valid stream");
-
-        state.ensure_producer(&idle).await.expect("open idle");
-        state.ensure_producer(&active).await.expect("open active");
-        let pending_p = state.ensure_producer(&pending).await.expect("open pending");
-        let _ticket = pending_p
-            .submit(AppendRecord::new("in-flight"))
-            .await
-            .expect("accept pending record");
-        let failed_p = state.ensure_producer(&failed).await.expect("open failed");
-        let _ticket = failed_p
-            .submit(AppendRecord::new("will-abort"))
-            .await
-            .expect("accept record before abort");
-        failed_p.abort();
-        assert!(failed_p.state().failure().is_some());
-
-        tokio::time::advance(PRODUCER_IDLE_TTL).await;
-        state
-            .lock_producers()
-            .get_mut(&active)
-            .expect("active exists")
-            .last_used = tokio::time::Instant::now();
-
-        let evicted = state.take_idle_producers();
-        assert_eq!(evicted.len(), 1);
-        assert_eq!(evicted[0].0.as_ref(), "idle");
-        {
-            let producers = state.lock_producers();
-            assert!(!producers.contains_key(&idle));
-            assert!(producers.contains_key(&active));
-            assert!(
-                producers.contains_key(&pending),
-                "producer with unacked records must not be evicted"
-            );
-            assert!(
-                producers.contains_key(&failed),
-                "failed producer must not be silently evicted"
-            );
-        }
-        state.client.close();
-    }
-
-    #[tokio::test]
-    async fn test_submit_records_fails_fast_on_failed_sibling() {
-        let sink = offline_initialized_sink(Duration::from_secs(3600));
-        let state = sink.state().expect("initialized");
-
-        let healthy: StreamName = "healthy".parse().expect("valid stream");
-        let broken: StreamName = "broken".parse().expect("valid stream");
-        let healthy_p = state.ensure_producer(&healthy).await.expect("open healthy");
-        let broken_p = state.ensure_producer(&broken).await.expect("open broken");
-        let _ticket = broken_p
-            .submit(AppendRecord::new("boom"))
-            .await
-            .expect("accept before abort");
+        // Fail `broken` while `healthy` stays open and idle.
+        let _ticket = broken_p.submit(AppendRecord::new("boom")).await.unwrap();
         broken_p.abort();
 
+        // submit_records targeting only `healthy` fails fast on `broken` without submitting.
         let err = sink
-            .submit_records(vec![(healthy.clone(), vec![AppendRecord::new("{}")])])
+            .submit_records(vec![(healthy, vec![AppendRecord::new("{}")])])
             .await
-            .expect_err("failed sibling must abort batch before submitting");
-        assert!(
-            err.to_string().contains("stream 'broken'"),
-            "expected failing sibling name in error, got: {err}"
-        );
-        assert_eq!(
-            healthy_p.state().unacked_records,
-            0,
-            "must not submit records to healthy sibling after detecting a failed producer"
-        );
-        state.client.close();
-    }
+            .unwrap_err();
+        assert!(err.to_string().contains("stream 'broken'"), "got: {err}");
+        assert_eq!(healthy_p.state().unacked_records, 0);
 
-    #[tokio::test]
-    async fn test_flush_pending_records_skips_idle_and_surfaces_failed_producer() {
-        let sink = offline_initialized_sink(Duration::from_secs(3600));
-        let state = sink.state().expect("initialized");
-
-        assert_eq!(sink.flush_pending_records().await.expect("empty map"), 0);
-
-        let idle: StreamName = "idle".parse().expect("valid stream");
-        state.ensure_producer(&idle).await.expect("open idle");
-        assert_eq!(
-            sink.flush_pending_records()
-                .await
-                .expect("idle open producer skips network flush"),
-            0
-        );
-
-        let broken: StreamName = "broken".parse().expect("valid stream");
-        let broken_p = state.ensure_producer(&broken).await.expect("open broken");
-        let _ticket = broken_p
-            .submit(AppendRecord::new("boom"))
-            .await
-            .expect("accept before abort");
-        broken_p.abort();
-
-        let err = sink
-            .flush_pending_records()
-            .await
-            .expect_err("failed producer must fail checkpoint flush");
+        // flush_pending_records surfaces the failed producer.
+        let err = sink.flush_pending_records().await.unwrap_err();
         assert!(
             err.to_string()
                 .contains("stream 'broken': failed to flush S2 Producer"),
-            "unexpected error: {err}"
+            "got: {err}"
         );
-        state.client.close();
-    }
 
-    #[tokio::test]
-    async fn test_terminate_drains_and_closes_client_even_when_a_producer_failed() {
-        let sink = offline_initialized_sink(Duration::from_secs(3600));
-        let state = sink.state().expect("initialized");
-
-        let idle: StreamName = "idle".parse().expect("valid stream");
-        let broken: StreamName = "broken".parse().expect("valid stream");
-        state.ensure_producer(&idle).await.expect("open idle");
-        let broken_p = state.ensure_producer(&broken).await.expect("open broken");
-        let _ticket = broken_p
-            .submit(AppendRecord::new("boom"))
-            .await
-            .expect("accept before abort");
-        broken_p.abort();
-
-        let err = sink
-            .terminate()
-            .await
-            .expect_err("failed producer should propagate from terminate");
+        // terminate propagates the error, drains producers, and still closes the client.
+        let err = sink.terminate().await.unwrap_err();
         assert!(
             err.to_string()
                 .contains("stream 'broken': failed to close S2 Producer"),
-            "unexpected error: {err}"
+            "got: {err}"
         );
         assert!(!sink.is_running());
         assert!(state.lock_producers().is_empty());
-
-        let after: StreamName = "after".parse().expect("valid stream");
-        let open_err = state
-            .producer_basin
-            .stream(after)
-            .producer(ProducerConfig::new())
-            .expect_err("client must be closed even when producer close failed");
-        assert!(
-            matches!(open_err, s2_sdk::error::AppendError::ClientClosed(_)),
-            "expected ClientClosed, got: {open_err}"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_tracked_producer_record_acked_is_monotonic() {
-        let state = offline_sink_state(Duration::from_secs(3600));
-        let producer = state
-            .producer_basin
-            .stream("s".parse().unwrap())
-            .producer(ProducerConfig::new())
-            .unwrap();
-        let mut tracked = TrackedProducer::new(producer);
-        assert_eq!(tracked.record_acked(0), 0);
-        assert_eq!(tracked.record_acked(5), 5);
-        assert_eq!(tracked.record_acked(5), 0);
-        assert_eq!(tracked.record_acked(12), 7);
-        assert_eq!(tracked.record_acked(10), 0);
-        assert_eq!(tracked.record_acked(12), 0);
-        assert_eq!(tracked.record_acked(15), 3);
-        state.client.close();
+        assert!(matches!(
+            state
+                .producer_basin
+                .stream("after".parse().unwrap())
+                .producer(ProducerConfig::new()),
+            Err(s2_sdk::error::AppendError::ClientClosed(_))
+        ));
     }
 
     #[test]

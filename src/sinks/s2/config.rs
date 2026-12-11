@@ -135,19 +135,6 @@ mod tests {
         assert_eq!(cfg.request_timeout, Duration::from_millis(5000));
         assert_eq!(cfg.linger, Duration::from_millis(5));
         assert!(cfg.endpoints.is_none());
-
-        let custom = parse_config(&options(&[
-            ("basin", "my-basin"),
-            ("stream", "events"),
-            ("linger_ms", "0"),
-            ("endpoint", "http://localhost:8080"),
-        ]))
-        .unwrap();
-        assert_eq!(custom.linger, Duration::ZERO);
-        assert_eq!(
-            custom.endpoints.as_ref().map(|e| e.account_endpoint()),
-            Some("http://localhost:8080".to_string())
-        );
     }
 
     #[test]

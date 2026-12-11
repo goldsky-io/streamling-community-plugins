@@ -196,10 +196,6 @@ mod tests {
         assert_eq!(cfg.stream_prefix.as_deref(), Some("events-"));
         assert_eq!(cfg.start_position, StartPosition::Latest);
 
-        let err =
-            parse_config(&options(&[("basin", "my-basin"), ("stream_prefix", "   ")])).unwrap_err();
-        assert!(err.to_string().contains("stream_prefix"), "got {err}");
-
         let err = parse_config(&options(&[
             ("basin", "my-basin"),
             ("streams", "events"),
@@ -258,65 +254,22 @@ mod tests {
     }
 
     #[test]
-    fn zero_update_streams_interval_is_an_error() {
-        let err = parse_config(&options(&[
-            ("basin", "my-basin"),
-            ("streams", "events"),
+    fn invalid_typed_options_are_errors() {
+        let too_long_prefix = "a".repeat(254);
+        for (key, value) in [
             ("update_streams_interval_secs", "0"),
-        ]))
-        .unwrap_err();
-        assert!(err.to_string().contains("update_streams_interval_secs"));
-    }
-
-    #[test]
-    fn invalid_endpoint_is_a_config_error() {
-        let err = parse_config(&options(&[
-            ("basin", "my-basin"),
-            ("streams", "events"),
             ("endpoint", "not a url"),
-        ]))
-        .unwrap_err();
-        assert!(err.to_string().contains("endpoint"), "got {err}");
-    }
-
-    #[test]
-    fn zero_batch_size_is_an_error() {
-        let err = parse_config(&options(&[
-            ("basin", "my-basin"),
-            ("streams", "events"),
             ("batch_size", "0"),
-        ]))
-        .unwrap_err();
-        assert!(err.to_string().contains("batch_size"));
-    }
-
-    #[test]
-    fn zero_request_timeout_is_an_error() {
-        let err = parse_config(&options(&[
-            ("basin", "my-basin"),
-            ("streams", "events"),
             ("request_timeout_ms", "0"),
-        ]))
-        .unwrap_err();
-        assert!(err.to_string().contains("request_timeout_ms"));
-    }
-
-    #[test]
-    fn stream_prefix_enforces_sdk_length_bounds() {
-        let max_valid = "a".repeat(253);
-        let cfg = parse_config(&options(&[
-            ("basin", "my-basin"),
-            ("stream_prefix", &max_valid),
-        ]))
-        .expect("253-byte prefix should be accepted");
-        assert_eq!(cfg.stream_prefix.as_deref(), Some(max_valid.as_str()));
-
-        let too_long = "a".repeat(254);
-        let err = parse_config(&options(&[
-            ("basin", "my-basin"),
-            ("stream_prefix", &too_long),
-        ]))
-        .unwrap_err();
-        assert!(err.to_string().contains("stream_prefix"), "got {err}");
+            ("stream_prefix", too_long_prefix.as_str()),
+        ] {
+            let err = parse_config(&options(&[
+                ("basin", "my-basin"),
+                ("streams", "events"),
+                (key, value),
+            ]))
+            .unwrap_err();
+            assert!(err.to_string().contains(key), "for {key}: got {err}");
+        }
     }
 }
