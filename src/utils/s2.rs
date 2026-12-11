@@ -93,4 +93,31 @@ mod tests {
         assert_eq!(row_kind_from_dbz_op(b"x"), None);
         assert_eq!(dbz_op_from_row_kind("x"), None);
     }
+
+    #[test]
+    fn optional_endpoints_and_client_validation() {
+        let opts = |pairs: &[(&str, &str)]| {
+            PluginOptions::for_test("s2_test", "STREAMLING__PLUGIN__S2_UTILS_TEST", pairs)
+        };
+
+        assert!(optional_endpoints(&opts(&[])).unwrap().is_none());
+        assert!(
+            optional_endpoints(&opts(&[("endpoint", "")]))
+                .unwrap()
+                .is_none()
+        );
+
+        let ep = optional_endpoints(&opts(&[("endpoint", "http://localhost:8080")]))
+            .unwrap()
+            .expect("override endpoint");
+        assert_eq!(ep.account_endpoint(), "http://localhost:8080");
+        assert!(ep.uses_basin_header());
+
+        let err = optional_endpoints(&opts(&[("endpoint", "not a url")])).unwrap_err();
+        assert!(err.to_string().contains("endpoint"), "got {err}");
+
+        assert!(s2_client("token".to_string(), Duration::from_secs(5), Some(ep)).is_ok());
+        assert!(s2_client(String::new(), Duration::from_secs(5), None).is_err());
+        assert!(s2_client("token".to_string(), Duration::ZERO, None).is_err());
+    }
 }

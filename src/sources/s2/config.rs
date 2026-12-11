@@ -193,8 +193,12 @@ mod tests {
         ]))
         .unwrap();
         assert!(cfg.streams.is_empty());
-        assert!(cfg.stream_prefix.is_some());
+        assert_eq!(cfg.stream_prefix.as_deref(), Some("events-"));
         assert_eq!(cfg.start_position, StartPosition::Latest);
+
+        let err =
+            parse_config(&options(&[("basin", "my-basin"), ("stream_prefix", "   ")])).unwrap_err();
+        assert!(err.to_string().contains("stream_prefix"), "got {err}");
 
         let err = parse_config(&options(&[
             ("basin", "my-basin"),
@@ -298,7 +302,15 @@ mod tests {
     }
 
     #[test]
-    fn invalid_stream_prefix_is_an_error() {
+    fn stream_prefix_enforces_sdk_length_bounds() {
+        let max_valid = "a".repeat(253);
+        let cfg = parse_config(&options(&[
+            ("basin", "my-basin"),
+            ("stream_prefix", &max_valid),
+        ]))
+        .expect("253-byte prefix should be accepted");
+        assert_eq!(cfg.stream_prefix.as_deref(), Some(max_valid.as_str()));
+
         let too_long = "a".repeat(254);
         let err = parse_config(&options(&[
             ("basin", "my-basin"),

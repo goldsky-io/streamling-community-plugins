@@ -413,6 +413,7 @@ mod tests {
         let mut scan = PrefixScan::default();
 
         let first_input = scan.list_input(prefix);
+        assert_eq!(first_input.prefix(), prefix);
         assert_eq!(first_input.limit(), Some(STREAM_LIST_PAGE_LIMIT));
         assert_eq!(first_input.start_after(), "");
 
@@ -424,6 +425,7 @@ mod tests {
         );
 
         let second_input = scan.list_input(prefix);
+        assert_eq!(second_input.prefix(), prefix);
         assert_eq!(second_input.limit(), Some(STREAM_LIST_PAGE_LIMIT));
         assert_eq!(
             second_input.start_after(),
@@ -431,9 +433,20 @@ mod tests {
             "the next interval must resume after the prior page"
         );
 
-        let second_page = vec![stream_name("events-c")];
+        // An all-deleted page yields no live names, but `next_start_after`
+        // from the unfiltered page must still advance the scan without
+        // prematurely completing or adding the deleting stream to `seen`.
+        let all_deleted_completed = scan.record_page(&[], Some("events-b-deleting".to_string()));
+        assert!(
+            all_deleted_completed.is_none(),
+            "an all-deleted intermediate page must not trigger pruning"
+        );
+        let third_input = scan.list_input(prefix);
+        assert_eq!(third_input.start_after(), "events-b-deleting");
+
+        let final_page = vec![stream_name("events-c")];
         let completed = scan
-            .record_page(&second_page, None)
+            .record_page(&final_page, None)
             .expect("the terminal page completes the scan");
         assert_eq!(
             completed,
@@ -459,26 +472,40 @@ mod tests {
     }
 
     #[test]
-    fn extract_data_records_filters_command_records() {
+    fn extract_data_records_filters_command_records_and_preserves_fields() {
         use s2_sdk::types::{Header, SequencedRecord};
 
         let stream_name: Arc<str> = Arc::from("events");
         let batch = ReadBatch::new(
             vec![
-                SequencedRecord::new(10, r#"{"id":1}"#, vec![], 1_000),
-                SequencedRecord::new(11, "token", vec![Header::new("", "fence")], 1_001),
+                SequencedRecord::new(9, "token", vec![Header::new("", "fence")], 999),
+                SequencedRecord::new(10, r#"{"id":1}"#, vec![Header::new("dbz.op", "u")], 1_000),
                 SequencedRecord::new(
-                    12,
+                    11,
                     10u64.to_be_bytes().to_vec(),
                     vec![Header::new("", "trim")],
-                    1_002,
+                    1_001,
                 ),
+                SequencedRecord::new(12, r#"{"id":2}"#, vec![], 1_002),
             ],
             None,
         );
         let records = extract_data_records(&stream_name, batch);
-        assert_eq!(records.len(), 1);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].stream.as_ref(), "events");
         assert_eq!(records[0].seq_num, 10);
+        assert_eq!(records[0].timestamp, 1_000);
+        assert_eq!(records[0].body.as_ref(), br#"{"id":1}"#);
+        assert_eq!(
+            records[0].headers,
+            vec![(
+                bytes::Bytes::from_static(b"dbz.op"),
+                bytes::Bytes::from_static(b"u")
+            )]
+        );
+        assert_eq!(records[1].seq_num, 12);
+        assert_eq!(records[1].body.as_ref(), br#"{"id":2}"#);
+        assert!(records[1].headers.is_empty());
 
         let command_only = ReadBatch::new(
             vec![SequencedRecord::new(
@@ -490,6 +517,35 @@ mod tests {
             None,
         );
         assert!(extract_data_records(&stream_name, command_only).is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_stream_exits_immediately_when_client_is_closed() {
+        use s2_sdk::types::S2Endpoints;
+
+        let s2 = S2::new(
+            S2Config::new("token")
+                .with_endpoints(S2Endpoints::single("http://127.0.0.1:1").unwrap()),
+        )
+        .unwrap();
+        let stream = s2
+            .basin("test-basin".parse().unwrap())
+            .stream(stream_name("events"));
+        s2.close();
+
+        let (tx, _rx) = mpsc::channel(1);
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            read_stream(
+                stream,
+                Arc::from("events"),
+                0,
+                tx,
+                test_support::metrics_recorder(),
+            ),
+        )
+        .await
+        .expect("read_stream must exit immediately on ClientClosed without sleeping");
     }
 
     #[tokio::test(flavor = "multi_thread")]
