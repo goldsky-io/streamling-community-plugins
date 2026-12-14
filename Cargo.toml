@@ -92,7 +92,7 @@ reqwest = { version = "0.12", default-features = false }
 # Rust client for the Zama SDK daemon. Pinned exactly: the daemon protocol is
 # beta and the client must run at the same version as the daemon, which is
 # built from the matching `v<version>` tag of zama-ai/sdk.
-zama_sdk = "=3.8.0-beta.5"
+zama_sdk = "=3.9.2"
 # EIP-712 hashing and secp256k1 signing of decryption permits.
 alloy-dyn-abi = { version = "1.7", default-features = false, features = ["std", "eip712"] }
 k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }

@@ -10605,9 +10605,9 @@ dependencies = [
 
 [[package]]
 name = "zama_sdk"
-version = "3.8.0-beta.5"
+version = "3.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "450182048d51c4e1217bacf1c5446dc92c3bacd2b12b51b46ead2481d7764cfd"
+checksum = "454efa818809d5004e063e0804239045ee581948b4ef5b646749ff1ddc9d6a87"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -10617,6 +10617,7 @@ dependencies = [
  "hyper-util",
  "num-bigint",
  "prost",
+ "rustix",
  "serde_json",
  "tokio",
  "tokio-stream",
