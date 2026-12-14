@@ -379,7 +379,7 @@ The examples read committed Sepolia log fixtures (`examples/fixtures/`), so they
 
 ```bash
 # Zama SDK daemon, same version as `zama_sdk` in Cargo.toml
-git clone --depth 1 --branch v3.8.0-beta.5 https://github.com/zama-ai/sdk.git
+git clone --depth 1 --branch v3.9.2 https://github.com/zama-ai/sdk.git
 (cd sdk && CI=1 pnpm install --frozen-lockfile && CI=1 pnpm daemon:build)
 mkdir -p /tmp/zama-sdk && chmod 700 /tmp/zama-sdk
 (cd sdk/packages/sdk-daemon && ZAMA_SDK_DAEMON_SOCKET_PATH=/tmp/zama-sdk/zama.sock npx -y node@24 dist/main.js) &
