@@ -2070,7 +2070,7 @@ dependencies = [
 
 [[package]]
 name = "community_plugins"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "abi_stable",
  "alloy-dyn-abi",
