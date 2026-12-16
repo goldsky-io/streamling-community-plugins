@@ -22,6 +22,8 @@ const REFRESH_BEFORE_EXPIRY: Duration = Duration::from_secs(15 * 60);
 const EXPIRY_MARGIN: Duration = Duration::from_secs(30);
 /// Also the shortest time between two STS calls while the cached credentials work.
 const REFRESH_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// Short, so uploads queued behind a failed refresh share its failure without delaying recovery.
+const EXPIRED_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const STS_TIMEOUT: Duration = Duration::from_secs(30);
 const TTL_WITHOUT_EXPIRY: Duration = Duration::from_secs(30 * 60);
 
@@ -197,10 +199,20 @@ impl CredentialProvider for AssumedRoleCredentials {
 
         let _guard = self.refreshing.lock().await;
         let latest = self.cached();
-        if latest.is_usable(SystemTime::now()) {
+        let now = SystemTime::now();
+        if latest.is_usable(now) {
             return Ok(latest.credential);
         }
-        self.refresh().await.map_err(|error| refresh_error(&error))
+        if now < latest.retry_refresh_after {
+            return Err(refresh_error("the last attempt just failed"));
+        }
+        self.refresh().await.map_err(|error| {
+            self.store(Cached {
+                retry_refresh_after: SystemTime::now() + EXPIRED_RETRY_INTERVAL,
+                ..latest
+            });
+            refresh_error(&error)
+        })
     }
 }
 
@@ -461,6 +473,34 @@ mod tests {
             "{error:?}"
         );
         assert!(error.to_string().contains("sts is down"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn concurrent_uploads_share_a_failed_refresh_of_expired_credentials() {
+        let gate = Arc::new(Notify::new());
+        let (credentials, scripted) = provider(
+            credentials("FIRST", EXPIRED),
+            vec![Err("sts is down".to_string())],
+            Some(gate.clone()),
+        );
+        let uploads: Vec<_> = (0..8)
+            .map(|_| {
+                let credentials = credentials.clone();
+                tokio::spawn(async move { credentials.get_credential().await })
+            })
+            .collect();
+        while scripted.calls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        gate.notify_one();
+        for upload in uploads {
+            let error = upload.await.unwrap().unwrap_err();
+            assert!(
+                matches!(error, object_store::Error::Generic { .. }),
+                "{error:?}"
+            );
+        }
+        assert_eq!(scripted.calls.load(Ordering::SeqCst), 1);
     }
 
     fn role() -> AssumeRoleConfig {
