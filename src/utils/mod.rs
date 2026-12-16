@@ -1,3 +1,4 @@
+pub mod aws_assume_role;
 pub mod decimal_arb;
 pub mod iceberg;
 pub mod parquet_compression;

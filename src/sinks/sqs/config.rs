@@ -1,17 +1,10 @@
 //! SQS sink option parsing; runs at pipeline validation too, where runtime env is absent.
 
+use crate::utils::aws_assume_role::AssumeRoleConfig;
 use crate::utils::plugin_options::PluginOptions;
 use streamling_plugin::PluginError;
-use tracing::warn;
 
 pub const DEFAULT_ROLE_SESSION_NAME: &str = "streamling-sqs-sink";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AssumeRoleConfig {
-    pub role_arn: String,
-    pub external_id: Option<String>,
-    pub session_name: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqsSinkConfig {
@@ -27,37 +20,12 @@ impl SqsSinkConfig {
         if opts.lookup_non_empty("access_key_id").is_some()
             != opts.lookup_non_empty("secret_access_key").is_some()
         {
-            return Err(invalid(
-                "access_key_id and secret_access_key must be set together",
+            return Err(PluginError::Internal(
+                "sqs_sink: access_key_id and secret_access_key must be set together".to_string(),
             ));
         }
 
-        // Operators may set `external_id` on every sqs sink, so alone it's ignored.
-        let assume_role = match opts.lookup_non_empty("role_arn") {
-            None => None,
-            Some(role_arn) => {
-                validate_role_arn(&role_arn)?;
-                // Env only: the operator, not the pipeline author, chooses the external ID.
-                let external_id = opts.env_non_empty("external_id");
-                if external_id.is_none() && opts.lookup_non_empty("external_id").is_some() {
-                    warn!(
-                        "sqs_sink: external_id in YAML is ignored; it is read only from STREAMLING__PLUGIN__SQS_SINK__EXTERNAL_ID"
-                    );
-                }
-                if let Some(id) = &external_id {
-                    validate_external_id(id)?;
-                }
-                let session_name = opts
-                    .lookup_non_empty("role_session_name")
-                    .unwrap_or_else(|| DEFAULT_ROLE_SESSION_NAME.to_string());
-                validate_session_name(&session_name)?;
-                Some(AssumeRoleConfig {
-                    role_arn,
-                    external_id,
-                    session_name,
-                })
-            }
-        };
+        let assume_role = AssumeRoleConfig::from_options(opts, DEFAULT_ROLE_SESSION_NAME)?;
 
         // Without this, a pipeline with no `region` uses the host's AWS_REGION for the queue.
         let region = opts.lookup_non_empty("region").or_else(|| {
@@ -80,57 +48,6 @@ fn region_from_queue_url(url: &str) -> Option<String> {
     let rest = host.strip_prefix("sqs.")?;
     let (region, domain) = rest.split_once('.')?;
     matches!(domain, "amazonaws.com" | "amazonaws.com.cn").then(|| region.to_string())
-}
-
-fn invalid(reason: impl std::fmt::Display) -> PluginError {
-    PluginError::Internal(format!("sqs_sink: {reason}"))
-}
-
-/// `arn:<partition>:iam::<12-digit account>:role/<path/name>`.
-fn validate_role_arn(arn: &str) -> Result<(), PluginError> {
-    let parts: Vec<&str> = arn.splitn(6, ':').collect();
-    let valid = parts.len() == 6
-        && parts[0] == "arn"
-        && parts[1].starts_with("aws")
-        && parts[2] == "iam"
-        && parts[3].is_empty()
-        && parts[4].len() == 12
-        && parts[4].bytes().all(|b| b.is_ascii_digit())
-        && parts[5].len() > "role/".len()
-        && parts[5].starts_with("role/");
-    if valid {
-        Ok(())
-    } else {
-        Err(invalid(format!(
-            "role_arn '{arn}' is not an IAM role ARN (arn:aws:iam::<account-id>:role/<name>)"
-        )))
-    }
-}
-
-fn is_sts_name_char(c: char, extra: &str) -> bool {
-    c.is_ascii_alphanumeric() || "_+=,.@-".contains(c) || extra.contains(c)
-}
-
-/// STS RoleSessionName: 2-64 chars of `[\w+=,.@-]`.
-fn validate_session_name(name: &str) -> Result<(), PluginError> {
-    if (2..=64).contains(&name.len()) && name.chars().all(|c| is_sts_name_char(c, "")) {
-        Ok(())
-    } else {
-        Err(invalid(format!(
-            "role_session_name '{name}' must be 2-64 characters of letters, digits and _+=,.@-"
-        )))
-    }
-}
-
-/// STS ExternalId: 2-1224 chars of `[\w+=,.@:/-]`.
-fn validate_external_id(id: &str) -> Result<(), PluginError> {
-    if (2..=1224).contains(&id.len()) && id.chars().all(|c| is_sts_name_char(c, ":/")) {
-        Ok(())
-    } else {
-        Err(invalid(
-            "external_id must be 2-1224 characters of letters, digits and _+=,.@:/-",
-        ))
-    }
 }
 
 #[cfg(test)]
