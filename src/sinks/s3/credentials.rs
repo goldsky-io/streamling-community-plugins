@@ -9,6 +9,7 @@ use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvid
 use aws_sdk_sqs::error::DisplayErrorContext;
 use object_store::aws::AwsCredential;
 use object_store::client::CredentialProvider;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 use streamling_plugin::PluginError;
@@ -22,8 +23,6 @@ const REFRESH_BEFORE_EXPIRY: Duration = Duration::from_secs(15 * 60);
 const EXPIRY_MARGIN: Duration = Duration::from_secs(30);
 /// Also the shortest time between two STS calls while the cached credentials work.
 const REFRESH_RETRY_INTERVAL: Duration = Duration::from_secs(30);
-/// Short, so uploads queued behind a failed refresh share its failure without delaying recovery.
-const EXPIRED_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const STS_TIMEOUT: Duration = Duration::from_secs(30);
 const TTL_WITHOUT_EXPIRY: Duration = Duration::from_secs(30 * 60);
 
@@ -96,6 +95,7 @@ pub struct AssumedRoleCredentials {
     provider: SharedCredentialsProvider,
     cached: RwLock<Cached>,
     refreshing: tokio::sync::Mutex<()>,
+    failed_refreshes: AtomicU64,
 }
 
 impl std::fmt::Debug for AssumedRoleCredentials {
@@ -128,6 +128,7 @@ impl AssumedRoleCredentials {
             provider,
             cached: RwLock::new(Cached::new(initial, now, now)),
             refreshing: tokio::sync::Mutex::new(()),
+            failed_refreshes: AtomicU64::new(0),
         }
     }
 
@@ -145,11 +146,17 @@ impl AssumedRoleCredentials {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = cached;
     }
 
-    async fn refresh(&self) -> Result<Arc<AwsCredential>, String> {
-        let credentials = tokio::time::timeout(STS_TIMEOUT, self.provider.provide_credentials())
+    async fn request(&self) -> Result<Credentials, String> {
+        tokio::time::timeout(STS_TIMEOUT, self.provider.provide_credentials())
             .await
             .map_err(|_| format!("timed out after {}s", STS_TIMEOUT.as_secs()))?
-            .map_err(|e| DisplayErrorContext(&e).to_string())?;
+            .map_err(|e| DisplayErrorContext(&e).to_string())
+    }
+
+    async fn refresh(&self) -> Result<Arc<AwsCredential>, String> {
+        let credentials = self.request().await.inspect_err(|_| {
+            self.failed_refreshes.fetch_add(1, Ordering::SeqCst);
+        })?;
         let now = SystemTime::now();
         let cached = Cached::new(&credentials, now, now + REFRESH_RETRY_INTERVAL);
         let credential = cached.credential.clone();
@@ -197,22 +204,18 @@ impl CredentialProvider for AssumedRoleCredentials {
             };
         }
 
+        let failed_before = self.failed_refreshes.load(Ordering::SeqCst);
         let _guard = self.refreshing.lock().await;
         let latest = self.cached();
-        let now = SystemTime::now();
-        if latest.is_usable(now) {
+        if latest.is_usable(SystemTime::now()) {
             return Ok(latest.credential);
         }
-        if now < latest.retry_refresh_after {
-            return Err(refresh_error("the last attempt just failed"));
+        // Uploads that queued behind a failed refresh share its failure; a hanging STS would
+        // otherwise hold each of them in turn.
+        if self.failed_refreshes.load(Ordering::SeqCst) != failed_before {
+            return Err(refresh_error("the refresh this upload waited for failed"));
         }
-        self.refresh().await.map_err(|error| {
-            self.store(Cached {
-                retry_refresh_after: SystemTime::now() + EXPIRED_RETRY_INTERVAL,
-                ..latest
-            });
-            refresh_error(&error)
-        })
+        self.refresh().await.map_err(|error| refresh_error(&error))
     }
 }
 
@@ -378,7 +381,10 @@ mod tests {
         let gate = Arc::new(Notify::new());
         let (credentials, scripted) = provider(
             credentials("FIRST", EXPIRY_MARGIN + Duration::from_secs(1)),
-            vec![Err("sts is down".to_string())],
+            vec![
+                Err("sts is down".to_string()),
+                Ok(credentials("SECOND", HOUR)),
+            ],
             Some(gate.clone()),
         );
         let upload = tokio::spawn({
@@ -396,6 +402,10 @@ mod tests {
             matches!(error, object_store::Error::Generic { .. }),
             "{error:?}"
         );
+
+        // The retry interval of the early refresh does not hold back the next attempt.
+        gate.notify_one();
+        assert_eq!(credentials.get_credential().await.unwrap().key_id, "SECOND");
     }
 
     #[tokio::test]
@@ -462,9 +472,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_refresh_of_expired_credentials_is_a_retriable_error() {
-        let (credentials, _) = provider(
+        let (credentials, scripted) = provider(
             credentials("FIRST", EXPIRED),
-            vec![Err("sts is down".to_string())],
+            vec![
+                Err("sts is down".to_string()),
+                Ok(credentials("SECOND", HOUR)),
+            ],
             None,
         );
         let error = credentials.get_credential().await.unwrap_err();
@@ -473,6 +486,11 @@ mod tests {
             "{error:?}"
         );
         assert!(error.to_string().contains("sts is down"), "{error}");
+        assert_eq!(scripted.calls.load(Ordering::SeqCst), 1);
+
+        // The next attempt asks STS again at once.
+        assert_eq!(credentials.get_credential().await.unwrap().key_id, "SECOND");
+        assert_eq!(scripted.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
