@@ -1,3 +1,4 @@
+pub mod credentials;
 pub mod partitioning;
 pub mod sink;
 
