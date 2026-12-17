@@ -35,7 +35,11 @@ impl PluginOptions {
         )
     }
 
-    fn env_key(&self, key: &str) -> String {
+    pub fn plugin_name(&self) -> &str {
+        &self.plugin_name
+    }
+
+    pub fn env_key(&self, key: &str) -> String {
         format!("{}__{}", self.env_prefix, key.to_uppercase())
     }
 

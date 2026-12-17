@@ -1,6 +1,9 @@
 use arrow::array::RecordBatch;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
+use aws_config::BehaviorVersion;
+use aws_config::meta::region::RegionProviderChain;
+use aws_types::region::Region;
 use futures::stream::{self, StreamExt};
 use object_store::ObjectStore;
 use object_store::aws::{AmazonS3, AmazonS3Builder};
@@ -23,6 +26,7 @@ use streamling_plugin::{
 use tracing::{error, info, trace, warn};
 use uuid::Uuid;
 
+use super::credentials::{AssumedRoleCredentials, assume_role_config};
 use super::partitioning::{PartitionConfig, partition_batch};
 use crate::utils::parquet_compression::{
     CompressionError, LEVELED_CODECS, SUPPORTED_CODECS, parquet_compression,
@@ -262,6 +266,7 @@ impl PartitionedSinkPlugin for S3Sink {
         PartitionConfig::parse(opts.get("partition_columns").ok().as_deref(), &input_schema)
             .map_err(configuration_error)?;
         Self::parse_compression_options(&opts).map_err(configuration_error)?;
+        assume_role_config(&opts).map_err(configuration_error)?;
         Ok(SinkDescription {
             labels: Vec::new(),
             input_placement: InputPlacement::RoundRobin,
@@ -324,16 +329,8 @@ impl SinkPlugin for S3Sink {
             .map(|p| p.trim_end_matches('/').to_string());
         let _ = self.prefix.set(prefix);
 
-        let access_key_id = self.opts.get_secret("access_key_id").ok_or_else(|| {
-            let err = "s3_sink: required option 'access_key_id' is not specified";
-            error!(error = %err, "S3 sink initialization failed");
-            PluginError::Internal(err.to_string())
-        })?;
-
-        let secret_access_key = self.opts.get_secret("secret_access_key").ok_or_else(|| {
-            let err = "s3_sink: required option 'secret_access_key' is not specified";
-            error!(error = %err, "S3 sink initialization failed");
-            PluginError::Internal(err.to_string())
+        let assume_role = assume_role_config(&self.opts).inspect_err(|e| {
+            error!(error = %e, "S3 sink initialization failed");
         })?;
 
         let region = self.opts.get("region")?;
@@ -343,19 +340,49 @@ impl SinkPlugin for S3Sink {
             bucket = %bucket,
             region = %region,
             endpoint = self.opts.get("endpoint").ok(),
+            role_arn = assume_role.as_ref().map(|role| role.role_arn.as_str()),
             "Configuring S3 store"
         );
 
-        // Build S3 store with credentials
         let mut builder = AmazonS3Builder::new()
             .with_bucket_name(bucket.clone())
-            .with_region(&region)
-            .with_access_key_id(access_key_id)
-            .with_secret_access_key(secret_access_key);
+            .with_region(&region);
 
-        // Optional session token (required for temporary STS credentials)
-        if let Some(token) = self.opts.get_secret("session_token") {
-            builder = builder.with_token(token);
+        if let Some(role) = &assume_role {
+            // STS in the host's region first: the pipeline's own identity is resolved there.
+            let sts_region =
+                RegionProviderChain::default_provider().or_else(Region::new(region.clone()));
+            let base = aws_config::defaults(BehaviorVersion::latest())
+                .region(sts_region)
+                .load()
+                .await;
+            let credentials = AssumedRoleCredentials::assume(&base, role)
+                .await
+                .inspect_err(|e| {
+                    error!(error = %e, "S3 sink initialization failed");
+                })?;
+            builder = builder.with_credentials(Arc::new(credentials));
+        } else {
+            let access_key_id = self.opts.get_secret("access_key_id").ok_or_else(|| {
+                let err = "s3_sink: required option 'access_key_id' is not specified";
+                error!(error = %err, "S3 sink initialization failed");
+                PluginError::Internal(err.to_string())
+            })?;
+
+            let secret_access_key = self.opts.get_secret("secret_access_key").ok_or_else(|| {
+                let err = "s3_sink: required option 'secret_access_key' is not specified";
+                error!(error = %err, "S3 sink initialization failed");
+                PluginError::Internal(err.to_string())
+            })?;
+
+            builder = builder
+                .with_access_key_id(access_key_id)
+                .with_secret_access_key(secret_access_key);
+
+            // Optional session token (required for temporary STS credentials)
+            if let Some(token) = self.opts.get_secret("session_token") {
+                builder = builder.with_token(token);
+            }
         }
 
         // Optional endpoint URL (for S3-compatible services)
@@ -697,6 +724,19 @@ mod tests {
             &[("compression", "lzo")][..],
             &[("compression", "snappy"), ("compression_level", "3")][..],
             &[("partition_columns", "missing")][..],
+        ] {
+            assert!(describe_with(pairs).is_err(), "for {pairs:?}");
+        }
+    }
+
+    #[test]
+    fn test_describe_checks_role_options_at_planning_time() {
+        let role = ("role_arn", "arn:aws:iam::123456789012:role/partner-role");
+        assert!(describe_with(&[role]).is_ok());
+        for pairs in [
+            &[("role_arn", "not-an-arn")][..],
+            &[role, ("access_key_id", "AKIA")][..],
+            &[role, ("endpoint", "https://minio.example.com")][..],
         ] {
             assert!(describe_with(pairs).is_err(), "for {pairs:?}");
         }

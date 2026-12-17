@@ -2,10 +2,8 @@ use arrow::array::RecordBatch;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use aws_config::meta::region::{ProvideRegion, RegionProviderChain};
-use aws_config::sts::AssumeRoleProvider;
 use aws_config::{BehaviorVersion, ConfigLoader, SdkConfig};
 use aws_credential_types::Credentials;
-use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use aws_sdk_sqs::Client as SqsClient;
 use aws_sdk_sqs::error::DisplayErrorContext;
@@ -21,7 +19,8 @@ use streamling_plugin::ffi::PluginMetricsRecorder;
 use streamling_plugin::{CheckpointEpoch, PluginError, PluginInitializationError, SinkPlugin};
 use tracing::{debug, info, warn};
 
-use super::config::{AssumeRoleConfig, SqsSinkConfig};
+use super::config::SqsSinkConfig;
+use crate::utils::aws_assume_role::{AssumeRoleConfig, assume_role_error, assume_role_provider};
 use crate::utils::plugin_options::{PluginOptions, configuration_error};
 use crate::utils::record_batch_json;
 
@@ -107,36 +106,16 @@ async fn with_assumed_role(
     base: SdkConfig,
     role: &AssumeRoleConfig,
 ) -> Result<SdkConfig, PluginError> {
-    let mut builder = AssumeRoleProvider::builder(&role.role_arn)
-        .session_name(&role.session_name)
-        .configure(&base);
-    if let Some(external_id) = &role.external_id {
-        builder = builder.external_id(external_id);
-    }
-    let provider = builder.build().await;
+    let provider = assume_role_provider(&base, role).await;
     // Assume once up front so a broken trust relationship fails startup, not the first batch.
     provider
         .provide_credentials()
         .await
-        .map_err(|e| assume_role_error(role, &e))?;
+        .map_err(|e| assume_role_error("sqs_sink", role, &e))?;
     Ok(base
         .into_builder()
         .credentials_provider(SharedCredentialsProvider::new(provider))
         .build())
-}
-
-fn assume_role_error(role: &AssumeRoleConfig, error: &CredentialsError) -> PluginError {
-    let hint = if matches!(error, CredentialsError::ProviderError(_)) {
-        " The role's trust policy must allow this pipeline's AWS identity and that external ID."
-    } else {
-        ""
-    };
-    PluginError::Internal(format!(
-        "sqs_sink: could not assume role {} with external ID {}: {}.{hint}",
-        role.role_arn,
-        role.external_id.as_deref().unwrap_or("(none)"),
-        DisplayErrorContext(error)
-    ))
 }
 
 #[async_trait]
@@ -503,10 +482,10 @@ fn next_chunk_len(bodies: &[(usize, String)], max_count: usize, max_bytes: usize
 mod tests {
     use super::*;
     use crate::sinks::sqs::config::DEFAULT_ROLE_SESSION_NAME;
-    use aws_smithy_async::rt::sleep::{SharedAsyncSleep, TokioSleep};
-    use aws_smithy_async::time::SharedTimeSource;
-    use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
-    use aws_smithy_types::body::SdkBody;
+    use crate::utils::aws_assume_role::test_support::{
+        ASSUME_ROLE_DENIED, ASSUME_ROLE_OK, EXTERNAL_ID, ROLE, base_config, sts_events,
+    };
+    use aws_smithy_http_client::test_util::StaticReplayClient;
 
     /// `count` rows of exactly `len` bytes each, every one valid JSON.
     fn rows(count: usize, len: usize) -> Vec<String> {
@@ -621,33 +600,6 @@ mod tests {
         assert_eq!(next_chunk_len(&bodies, SQS_MAX_BATCH_SIZE, 10), 1);
     }
 
-    const ROLE: &str = "arn:aws:iam::123456789012:role/partner-role";
-    const EXTERNAL_ID: &str = "tenant:abc";
-
-    const ASSUME_ROLE_OK: &str = r#"<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials><AccessKeyId>ASIAASSUMED</AccessKeyId><SecretAccessKey>secret</SecretAccessKey><SessionToken>token</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials><AssumedRoleUser><AssumedRoleId>AROAEXAMPLE:streamling-sqs-sink</AssumedRoleId><Arn>arn:aws:sts::123456789012:assumed-role/partner-role/streamling-sqs-sink</Arn></AssumedRoleUser></AssumeRoleResult></AssumeRoleResponse>"#;
-
-    const ASSUME_ROLE_DENIED: &str = r#"<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>not authorized to perform: sts:AssumeRole</Message></Error><RequestId>req-1</RequestId></ErrorResponse>"#;
-
-    fn sts_events(responses: &[(u16, &str)]) -> StaticReplayClient {
-        StaticReplayClient::new(
-            responses
-                .iter()
-                .map(|(status, body)| {
-                    ReplayEvent::new(
-                        http::Request::builder()
-                            .uri("https://sts.us-east-1.amazonaws.com/")
-                            .body(SdkBody::empty())
-                            .unwrap(),
-                        http::Response::builder()
-                            .status(*status)
-                            .body(SdkBody::from(*body))
-                            .unwrap(),
-                    )
-                })
-                .collect(),
-        )
-    }
-
     fn opts(pairs: &[(&str, &str)]) -> PluginOptions {
         let base = [
             ("region", "us-east-1"),
@@ -657,24 +609,6 @@ mod tests {
         ];
         let all: Vec<_> = base.iter().chain(pairs).copied().collect();
         PluginOptions::for_test("sqs_sink", "STREAMLING__PLUGIN__SQS_SINK_UNIT_TEST", &all)
-    }
-
-    /// Built by hand so host AWS env or profiles (e.g. `AWS_ENDPOINT_URL`) can't redirect STS.
-    fn base_config(http: &StaticReplayClient, region: Option<&str>) -> SdkConfig {
-        SdkConfig::builder()
-            .behavior_version(BehaviorVersion::latest())
-            .region(region.map(|r| Region::new(r.to_string())))
-            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
-                "AKIDBASE",
-                "base-secret",
-                None,
-                None,
-                "test",
-            )))
-            .http_client(http.clone())
-            .sleep_impl(SharedAsyncSleep::new(TokioSleep::new()))
-            .time_source(SharedTimeSource::default())
-            .build()
     }
 
     fn role() -> AssumeRoleConfig {

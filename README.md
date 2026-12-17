@@ -19,9 +19,12 @@ All YAML options can also be set via `STREAMLING__PLUGIN__S3_SINK__<KEY>` enviro
 |---|---|---|
 | `bucket` | yes | S3 bucket name |
 | `region` | yes | AWS region |
-| `access_key_id` | yes | AWS access key (env var preferred) |
-| `secret_access_key` | yes | AWS secret key (env var preferred) |
+| `access_key_id` | yes, unless `role_arn` | AWS access key (env var preferred) |
+| `secret_access_key` | yes, unless `role_arn` | AWS secret key (env var preferred) |
 | `session_token` | no | STS session token (env var preferred) |
+| `role_arn` | no | IAM role to assume before writing, e.g. a role in the bucket owner's account. It is assumed with the default credential chain, so it cannot be combined with the static credentials above, `endpoint` or `allow_http` |
+| `external_id` | no | External ID sent with `sts:AssumeRole`. Read only from `STREAMLING__PLUGIN__S3_SINK__EXTERNAL_ID`, never YAML, so whoever runs the pipeline chooses it rather than its author. Ignored without `role_arn` |
+| `role_session_name` | no | Session name for the assumed role (default: `streamling-s3-sink`) |
 | `prefix` | no | Key prefix (trailing `/` is stripped) |
 | `endpoint` | no | Custom S3-compatible endpoint URL |
 | `allow_http` | no | Allow plain HTTP (auto-detected from `endpoint`) |
@@ -29,6 +32,8 @@ All YAML options can also be set via `STREAMLING__PLUGIN__S3_SINK__<KEY>` enviro
 | `max_concurrent_partition_uploads` | no | Max parallel partition uploads (default: 16) |
 | `compression` | no | Parquet codec: `zstd`, `gzip`, `brotli`, `snappy`, `lz4_raw` or `uncompressed` (default: `uncompressed`) |
 | `compression_level` | no | Only with `zstd` (1–22, default 3), `gzip` (0–9, default 6) or `brotli` (0–11, default 1); rejected for other codecs |
+
+Assumed-role credentials are refreshed automatically before they expire. Environment variables apply to every `s3_sink` in a pipeline, so a sink with `role_arn` cannot share a pipeline with one whose static credentials come from env vars.
 
 The sink supports the node-level `parallelism:` setting. Each instance writes its own `batch_<uuid>.parquet` objects, so files do not collide, but object order no longer follows input order.
 
