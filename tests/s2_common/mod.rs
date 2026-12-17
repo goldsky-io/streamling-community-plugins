@@ -3,8 +3,7 @@
 
 use s2_sdk::S2;
 use s2_sdk::types::{
-    AppendInput, AppendRecord, AppendRecordBatch, BasinName, EnsureBasinInput, EnsureStreamInput,
-    Header, ReadFrom, ReadInput, ReadLimits, ReadStart, ReadStop, SequencedRecord, StreamName,
+    AppendRecord, BasinName, Header, ReadInput, ReadStart, SequencedRecord, StreamName,
 };
 use s2_testcontainers::S2Lite;
 use streamling_e2e::{TestContext, TestContextOptions, init_tracing};
@@ -24,11 +23,11 @@ impl S2Fixture {
         let ctx = TestContext::with_options(options)
             .await
             .expect("failed to create test context");
-        let s2 = s2_lite.client().expect("failed to construct s2 client");
+        let s2 = s2_lite.client();
         let basin = format!("basin-{}", &ctx.test_id[..8])
             .parse::<BasinName>()
             .expect("valid basin name");
-        s2.ensure_basin(EnsureBasinInput::new(basin.clone()))
+        s2.ensure_basin(basin.clone())
             .await
             .expect("failed to ensure s2-lite basin");
         let endpoint = s2_lite.endpoint().to_string();
@@ -45,7 +44,7 @@ impl S2Fixture {
         let stream = name.parse::<StreamName>().expect("valid stream name");
         self.s2
             .basin(self.basin.clone())
-            .ensure_stream(EnsureStreamInput::new(stream.clone()))
+            .ensure_stream(stream.clone())
             .await
             .expect("failed to ensure s2-lite stream");
         stream
@@ -66,11 +65,9 @@ impl S2Fixture {
         let records = records
             .into_iter()
             .map(|(body, op)| {
-                let record = AppendRecord::new(body).expect("valid S2 record");
+                let record = AppendRecord::new(body);
                 match op {
-                    Some(op) => record
-                        .with_headers([Header::new("dbz.op", op.to_string())])
-                        .expect("valid S2 record headers"),
+                    Some(op) => record.with_headers([Header::new("dbz.op", op.to_string())]),
                     None => record,
                 }
             })
@@ -78,9 +75,7 @@ impl S2Fixture {
         self.s2
             .basin(self.basin.clone())
             .stream(stream.clone())
-            .append(AppendInput::new(
-                AppendRecordBatch::try_from_iter(records).expect("valid S2 batch"),
-            ))
+            .append(records)
             .await
             .expect("failed to append S2 records");
     }
@@ -90,11 +85,7 @@ impl S2Fixture {
         self.s2
             .basin(self.basin.clone())
             .stream(stream.clone())
-            .read(
-                ReadInput::new()
-                    .with_start(ReadStart::new().with_from(ReadFrom::SeqNum(0)))
-                    .with_stop(ReadStop::new().with_limits(ReadLimits::new().with_count(count))),
-            )
+            .read(ReadInput::new(ReadStart::SeqNum(0)).with_count(count as u64))
             .await
             .expect("failed to read s2-lite records")
             .records
